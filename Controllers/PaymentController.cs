@@ -1,4 +1,4 @@
-using Microsoft.AspNetCore.Mvc;
+﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using PericonAPI.Hubs;
@@ -1025,30 +1025,67 @@ namespace PericonAPI.Controllers
             var pendingRecharges = await _context.PaymentRecharges.CountAsync(r => r.Status == "PENDIENTE");
             var pendingWithdrawals = await _context.PaymentWithdrawals.CountAsync(w => w.Status == "PENDIENTE");
 
+            // Traer la última recarga registrada en el sistema (CUALQUIERA: sea aprobada automáticamente o pendiente)
             var latestRecharge = await _context.PaymentRecharges
                 .Include(r => r.User)
-                .Where(r => r.Status == "PENDIENTE")
                 .OrderByDescending(r => r.Id)
-                .Select(r => new { r.Id, r.AmountBs, r.CoinsAmount, Username = r.User != null ? r.User.Username : "Usuario" })
+                .Select(r => new
+                {
+                    r.Id,
+                    r.AmountBs,
+                    r.CoinsAmount,
+                    r.Status,
+                    r.Reference,
+                    r.AdminNotes,
+                    Username = r.User != null ? r.User.Username : "Usuario"
+                })
                 .FirstOrDefaultAsync();
 
+            // Traer la última solicitud de retiro registrada en el sistema
             var latestWithdrawal = await _context.PaymentWithdrawals
                 .Include(w => w.User)
-                .Where(w => w.Status == "PENDIENTE")
                 .OrderByDescending(w => w.Id)
-                .Select(w => new { w.Id, w.AmountBs, w.CoinsAmount, Username = w.User != null ? w.User.Username : "Usuario" })
+                .Select(w => new
+                {
+                    w.Id,
+                    w.AmountBs,
+                    w.CoinsAmount,
+                    w.Status,
+                    w.BankName,
+                    w.PhoneNumber,
+                    Username = w.User != null ? w.User.Username : "Usuario"
+                })
                 .FirstOrDefaultAsync();
+
+            bool isAutoApproved = latestRecharge != null && (
+                latestRecharge.Status == "APROBADO" ||
+                (!string.IsNullOrEmpty(latestRecharge.AdminNotes) && latestRecharge.AdminNotes.Contains("Tesoro Pagos"))
+            );
 
             return Ok(new
             {
                 pendingRecharges,
                 pendingWithdrawals,
+
+                // Datos de la última recarga general (sea aprobada automáticamente o pendiente)
                 latestRechargeId = latestRecharge != null ? latestRecharge.Id : 0,
                 latestRechargeAmountBs = latestRecharge != null ? latestRecharge.AmountBs : 0m,
+                latestRechargeCoins = latestRecharge != null ? latestRecharge.CoinsAmount : 0,
                 latestRechargeUser = latestRecharge != null ? latestRecharge.Username : "",
+                latestRechargeStatus = latestRecharge != null ? latestRecharge.Status : "",
+                latestRechargeReference = latestRecharge != null ? latestRecharge.Reference : "",
+                latestRechargeIsAutoApproved = isAutoApproved,
+                latestRechargeNotes = latestRecharge != null ? (latestRecharge.AdminNotes ?? "") : "",
+
+                // Datos del último retiro general
                 latestWithdrawalId = latestWithdrawal != null ? latestWithdrawal.Id : 0,
                 latestWithdrawalAmountBs = latestWithdrawal != null ? latestWithdrawal.AmountBs : 0m,
+                latestWithdrawalCoins = latestWithdrawal != null ? latestWithdrawal.CoinsAmount : 0,
                 latestWithdrawalUser = latestWithdrawal != null ? latestWithdrawal.Username : "",
+                latestWithdrawalStatus = latestWithdrawal != null ? latestWithdrawal.Status : "",
+                latestWithdrawalBank = latestWithdrawal != null ? latestWithdrawal.BankName : "",
+                latestWithdrawalPhone = latestWithdrawal != null ? latestWithdrawal.PhoneNumber : "",
+
                 timestamp = DateTime.UtcNow
             });
         }
