@@ -59,6 +59,9 @@ namespace PericonAPI.Models
 
         [MaxLength(128)]
         public string? DeviceFingerprint { get; set; }
+
+        [MaxLength(50)]
+        public string? PromoCode { get; set; }
     }
 
     public class AuthResponseDto

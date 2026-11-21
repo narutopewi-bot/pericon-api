@@ -27,6 +27,8 @@ namespace PericonAPI.Data
         public DbSet<EmailVerificationCode> EmailVerificationCodes { get; set; }
         public DbSet<DailyLeaderboardReward> DailyLeaderboardRewards { get; set; }
         public DbSet<PlatformExpense> PlatformExpenses { get; set; }
+        public DbSet<AffiliatePartner> AffiliatePartners { get; set; }
+        public DbSet<AffiliatePayout> AffiliatePayouts { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -36,6 +38,11 @@ namespace PericonAPI.Data
             {
                 entity.HasIndex(u => u.Username).IsUnique();
                 entity.HasIndex(u => u.Email).IsUnique();
+            });
+
+            modelBuilder.Entity<AffiliatePartner>(entity =>
+            {
+                entity.HasIndex(a => a.Code).IsUnique();
             });
         }
     }

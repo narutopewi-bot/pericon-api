@@ -261,35 +261,9 @@ namespace PericonAPI.Controllers
             // Solo la primera cuenta del dispositivo recibe las 300 monedas de bienvenida
             int welcomeCoins = isDeviceAlreadyUsed ? 0 : 300;
             int welcomeBonus = isDeviceAlreadyUsed ? 0 : 300;
-            int promoReward = 0;
-            PromoCode? appliedPromo = null;
-            User? referrerUser = null;
-
-            if (!isDeviceAlreadyUsed && !string.IsNullOrWhiteSpace(dto.PromoCode))
-            {
-                var cleanPromo = dto.PromoCode.Trim().ToUpperInvariant();
-                appliedPromo = await _context.PromoCodes.FirstOrDefaultAsync(p => p.Code == cleanPromo);
-                if (appliedPromo != null && appliedPromo.IsActive && (!appliedPromo.ExpiresAt.HasValue || appliedPromo.ExpiresAt.Value > DateTime.UtcNow) && appliedPromo.TimesUsed < appliedPromo.MaxUses)
-                {
-                    promoReward = appliedPromo.CoinsReward;
-                    welcomeCoins += promoReward;
-                    welcomeBonus += promoReward;
-                }
-                else
-                {
-                    // Verificar si es un código de referido o bodega
-                    referrerUser = await _context.Users.FirstOrDefaultAsync(u =>
-                        (u.ReferralCode != null && u.ReferralCode.ToUpper() == cleanPromo) ||
-                        u.Username.ToUpper() == cleanPromo);
-
-                    if (referrerUser != null)
-                    {
-                        promoReward = 100;
-                        welcomeCoins += 100;
-                        welcomeBonus += 100;
-                    }
-                }
-            }
+            var codeResolution = await ResolveRegistrationCodeAsync(dto.PromoCode, isDeviceAlreadyUsed);
+            welcomeCoins += codeResolution.RewardCoins;
+            welcomeBonus += codeResolution.RewardCoins;
 
             var user = new User
             {
@@ -303,8 +277,9 @@ namespace PericonAPI.Controllers
                 PasswordHash = passwordHash,
                 Coins = welcomeCoins,
                 BonusCoins = welcomeBonus,
-                ReferredByUserId = referrerUser?.Id,
-                ReferralCode = referrerUser != null ? (referrerUser.ReferralCode ?? referrerUser.Username.ToUpper()) : null,
+                ReferredByUserId = codeResolution.ReferrerUser?.Id,
+                AffiliatePartnerId = codeResolution.Partner?.Id,
+                RegisteredAffiliateCode = codeResolution.Partner?.Code,
                 Level = "Peón de Casona",
                 Experience = 0,
                 CreatedAt = DateTime.UtcNow,
@@ -314,33 +289,7 @@ namespace PericonAPI.Controllers
             _context.Users.Add(user);
             await _context.SaveChangesAsync();
 
-            if (appliedPromo != null && promoReward > 0)
-            {
-                appliedPromo.TimesUsed += 1;
-                _context.PromoCodeRedemptions.Add(new PromoCodeRedemption
-                {
-                    PromoCodeId = appliedPromo.Id,
-                    UserId = user.Id,
-                    CoinsAwarded = promoReward,
-                    RedeemedAt = DateTime.UtcNow
-                });
-                await _context.SaveChangesAsync();
-            }
-            else if (referrerUser != null)
-            {
-                _context.ReferralRecords.Add(new ReferralRecord
-                {
-                    ReferrerUserId = referrerUser.Id,
-                    ReferredUserId = user.Id,
-                    ReferralCode = referrerUser.ReferralCode ?? referrerUser.Username.ToUpper(),
-                    ReferredUsername = user.Username,
-                    CoinsAwardedReferred = 100,
-                    CoinsAwardedReferrer = 150,
-                    Status = "Pendiente",
-                    CreatedAt = DateTime.UtcNow
-                });
-                await _context.SaveChangesAsync();
-            }
+            await RecordRegistrationRedemptionAsync(user, codeResolution);
 
             return Ok(new AuthResponseDto
             {
@@ -362,8 +311,8 @@ namespace PericonAPI.Controllers
                 IsDeviceAlreadyUsed = isDeviceAlreadyUsed,
                 Message = isDeviceAlreadyUsed
                     ? $"¡Cuenta creada con éxito! Al registrarte desde un dispositivo previamente utilizado ({existingAccountOnDevice!.Username}), tu saldo inicial es de 0 monedas. Recarga en el cajero oficial o reclama recompensas diarias para jugar en las mesas."
-                    : (promoReward > 0
-                        ? $"¡Bienvenido a El Pericón! Se te han acreditado 300 monedas iniciales + {promoReward} monedas de regalo del código '{appliedPromo?.Code}'."
+                    : (codeResolution.RewardCoins > 0
+                        ? $"¡Bienvenido a El Pericón! Se te han acreditado 300 monedas iniciales + {codeResolution.RewardCoins} monedas de regalo del código '{codeResolution.Partner?.Code ?? codeResolution.Promo?.Code ?? codeResolution.ReferrerUser?.ReferralCode ?? dto.PromoCode?.Trim().ToUpperInvariant()}'."
                         : "Usuario registrado exitosamente.")
             });
         }
@@ -584,6 +533,9 @@ namespace PericonAPI.Controllers
 
                 int welcomeCoins = isDeviceAlreadyUsed ? 0 : 300;
                 int welcomeBonus = isDeviceAlreadyUsed ? 0 : 300;
+                var codeResolution = await ResolveRegistrationCodeAsync(dto.PromoCode, isDeviceAlreadyUsed);
+                welcomeCoins += codeResolution.RewardCoins;
+                welcomeBonus += codeResolution.RewardCoins;
 
                 // Generar un username único
                 var baseUsername = string.IsNullOrWhiteSpace(name) ? cleanEmail.Split('@')[0] : name.Trim();
@@ -607,6 +559,9 @@ namespace PericonAPI.Controllers
                     DeviceFingerprint = cleanFingerprint,
                     Coins = welcomeCoins,
                     BonusCoins = welcomeBonus,
+                    ReferredByUserId = codeResolution.ReferrerUser?.Id,
+                    AffiliatePartnerId = codeResolution.Partner?.Id,
+                    RegisteredAffiliateCode = codeResolution.Partner?.Code,
                     Level = "Peón de Casona",
                     Experience = 0,
                     CreatedAt = DateTime.UtcNow,
@@ -617,6 +572,8 @@ namespace PericonAPI.Controllers
 
                 _context.Users.Add(user);
                 await _context.SaveChangesAsync();
+
+                await RecordRegistrationRedemptionAsync(user, codeResolution);
             }
             else
             {
@@ -774,6 +731,86 @@ namespace PericonAPI.Controllers
             await _context.SaveChangesAsync();
 
             return Ok(new { message = "¡Contraseña restablecida exitosamente! Ya puedes iniciar sesión con tu nueva clave." });
+        }
+
+        private sealed class RegistrationCodeResolution
+        {
+            public AffiliatePartner? Partner { get; set; }
+            public PromoCode? Promo { get; set; }
+            public User? ReferrerUser { get; set; }
+            public int RewardCoins { get; set; }
+        }
+
+        private async Task<RegistrationCodeResolution> ResolveRegistrationCodeAsync(string? rawCode, bool isDeviceAlreadyUsed)
+        {
+            var res = new RegistrationCodeResolution();
+            if (string.IsNullOrWhiteSpace(rawCode)) return res;
+
+            var cleanCode = rawCode.Trim().ToUpperInvariant();
+
+            // 1. Prioridad: Restaurante / Aliado QR activo (vincula al jugador incluso si el dispositivo ya fue usado;
+            //    el bono de monedas gratis solo se acredita si es dispositivo nuevo para prevenir multi-cuentas)
+            var partner = await _context.AffiliatePartners.FirstOrDefaultAsync(p => p.Code == cleanCode && p.IsActive);
+            if (partner != null)
+            {
+                res.Partner = partner;
+                res.RewardCoins = isDeviceAlreadyUsed ? 0 : Math.Max(0, partner.BonusCoinsReward);
+                return res;
+            }
+
+            if (isDeviceAlreadyUsed) return res;
+
+            // 2. Cupón promocional
+            var promo = await _context.PromoCodes.FirstOrDefaultAsync(p => p.Code == cleanCode);
+            if (promo != null && promo.IsActive && (!promo.ExpiresAt.HasValue || promo.ExpiresAt.Value > DateTime.UtcNow) && promo.TimesUsed < promo.MaxUses)
+            {
+                res.Promo = promo;
+                res.RewardCoins = promo.CoinsReward;
+                return res;
+            }
+
+            // 3. Referido jugador-a-jugador
+            var referrer = await _context.Users.FirstOrDefaultAsync(u =>
+                (u.ReferralCode != null && u.ReferralCode.ToUpper() == cleanCode) ||
+                u.Username.ToUpper() == cleanCode);
+            if (referrer != null)
+            {
+                res.ReferrerUser = referrer;
+                res.RewardCoins = 100;
+            }
+
+            return res;
+        }
+
+        private async Task RecordRegistrationRedemptionAsync(User user, RegistrationCodeResolution res)
+        {
+            if (res.Promo != null && res.RewardCoins > 0)
+            {
+                res.Promo.TimesUsed += 1;
+                _context.PromoCodeRedemptions.Add(new PromoCodeRedemption
+                {
+                    PromoCodeId = res.Promo.Id,
+                    UserId = user.Id,
+                    CoinsAwarded = res.RewardCoins,
+                    RedeemedAt = DateTime.UtcNow
+                });
+                await _context.SaveChangesAsync();
+            }
+            else if (res.ReferrerUser != null)
+            {
+                _context.ReferralRecords.Add(new ReferralRecord
+                {
+                    ReferrerUserId = res.ReferrerUser.Id,
+                    ReferredUserId = user.Id,
+                    ReferralCode = res.ReferrerUser.ReferralCode ?? res.ReferrerUser.Username.ToUpper(),
+                    ReferredUsername = user.Username,
+                    CoinsAwardedReferred = res.RewardCoins,
+                    CoinsAwardedReferrer = 150,
+                    Status = "Pendiente",
+                    CreatedAt = DateTime.UtcNow
+                });
+                await _context.SaveChangesAsync();
+            }
         }
     }
 }

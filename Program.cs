@@ -524,6 +524,106 @@ using (var scope = app.Services.CreateScope())
         }
     }
 
+    // Migración automática: Restaurantes / Aliados QR (AffiliatePartners, AffiliatePayouts, Users.AffiliatePartnerId)
+    try
+    {
+        if (db.Database.IsSqlite())
+        {
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS PromoCodes (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Code TEXT NOT NULL,
+                    CoinsReward INTEGER NOT NULL DEFAULT 200,
+                    MaxUses INTEGER NOT NULL DEFAULT 1000,
+                    TimesUsed INTEGER NOT NULL DEFAULT 0,
+                    IsActive INTEGER NOT NULL DEFAULT 1,
+                    CreatedAt TEXT NOT NULL,
+                    ExpiresAt TEXT NULL
+                );
+            ");
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS PromoCodeRedemptions (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    PromoCodeId INTEGER NOT NULL,
+                    UserId INTEGER NOT NULL,
+                    CoinsAwarded INTEGER NOT NULL,
+                    RedeemedAt TEXT NOT NULL
+                );
+            ");
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS AffiliatePartners (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Code TEXT NOT NULL,
+                    BusinessName TEXT NOT NULL,
+                    Category TEXT NOT NULL DEFAULT 'Restaurante',
+                    OwnerName TEXT NULL,
+                    PhoneNumber TEXT NULL,
+                    BankName TEXT NULL,
+                    Cedula TEXT NULL,
+                    BonusCoinsReward INTEGER NOT NULL DEFAULT 100,
+                    CommissionRate DECIMAL(5,4) NOT NULL DEFAULT 0.20,
+                    AccessToken TEXT NOT NULL,
+                    Notes TEXT NULL,
+                    IsActive INTEGER NOT NULL DEFAULT 1,
+                    CreatedAt TEXT NOT NULL
+                );
+            ");
+            db.Database.ExecuteSqlRaw(@"CREATE UNIQUE INDEX IF NOT EXISTS IX_AffiliatePartners_Code ON AffiliatePartners(Code);");
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS AffiliatePayouts (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    AffiliatePartnerId INTEGER NOT NULL,
+                    AmountBs DECIMAL(18,2) NOT NULL,
+                    Reference TEXT NULL,
+                    Notes TEXT NULL,
+                    PaidAt TEXT NOT NULL,
+                    CreatedBy TEXT NULL
+                );
+            ");
+            try { db.Database.ExecuteSqlRaw("ALTER TABLE Users ADD COLUMN AffiliatePartnerId INTEGER NULL;"); } catch { }
+            try { db.Database.ExecuteSqlRaw("ALTER TABLE Users ADD COLUMN RegisteredAffiliateCode TEXT NULL;"); } catch { }
+        }
+        else
+        {
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS ""AffiliatePartners"" (
+                    ""Id"" SERIAL PRIMARY KEY,
+                    ""Code"" VARCHAR(30) NOT NULL,
+                    ""BusinessName"" VARCHAR(120) NOT NULL,
+                    ""Category"" VARCHAR(40) NOT NULL DEFAULT 'Restaurante',
+                    ""OwnerName"" VARCHAR(100) NULL,
+                    ""PhoneNumber"" VARCHAR(30) NULL,
+                    ""BankName"" VARCHAR(100) NULL,
+                    ""Cedula"" VARCHAR(20) NULL,
+                    ""BonusCoinsReward"" INT NOT NULL DEFAULT 100,
+                    ""CommissionRate"" DECIMAL(5,4) NOT NULL DEFAULT 0.20,
+                    ""AccessToken"" VARCHAR(64) NOT NULL,
+                    ""Notes"" VARCHAR(500) NULL,
+                    ""IsActive"" BOOLEAN NOT NULL DEFAULT TRUE,
+                    ""CreatedAt"" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+            ");
+            db.Database.ExecuteSqlRaw(@"CREATE UNIQUE INDEX IF NOT EXISTS ""IX_AffiliatePartners_Code"" ON ""AffiliatePartners""(""Code"");");
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS ""AffiliatePayouts"" (
+                    ""Id"" SERIAL PRIMARY KEY,
+                    ""AffiliatePartnerId"" INT NOT NULL,
+                    ""AmountBs"" DECIMAL(18,2) NOT NULL,
+                    ""Reference"" VARCHAR(80) NULL,
+                    ""Notes"" VARCHAR(300) NULL,
+                    ""PaidAt"" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                    ""CreatedBy"" VARCHAR(60) NULL
+                );
+            ");
+            try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Users"" ADD COLUMN IF NOT EXISTS ""AffiliatePartnerId"" INT NULL;"); } catch { }
+            try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Users"" ADD COLUMN IF NOT EXISTS ""RegisteredAffiliateCode"" VARCHAR(30) NULL;"); } catch { }
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[Startup] Error inicializando AffiliatePartners: {ex.Message}");
+    }
+
     // Auto-seed inicial si la base de datos está vacía (por ejemplo al conectar PostgreSQL en Render)
     if (!db.Users.Any())
     {

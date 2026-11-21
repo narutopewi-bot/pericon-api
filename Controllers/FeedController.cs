@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using PericonAPI.Classes;
 using PericonAPI.Data;
 using PericonAPI.Models;
 
@@ -193,8 +194,36 @@ namespace PericonAPI.Controllers
             return Ok(items);
         }
 
+        [HttpGet("affiliate-badge/{code}")]
+        public async Task<IActionResult> GetAffiliateBadge(string code)
+        {
+            if (string.IsNullOrWhiteSpace(code))
+            {
+                return NotFound();
+            }
+
+            var cleanCode = code.Trim().ToUpperInvariant();
+            var partner = await _context.AffiliatePartners
+                .AsNoTracking()
+                .FirstOrDefaultAsync(p => p.Code == cleanCode && p.IsActive);
+
+            if (partner == null)
+            {
+                return NotFound();
+            }
+
+            return Ok(new
+            {
+                code = partner.Code,
+                businessName = partner.BusinessName,
+                category = partner.Category,
+                bonusCoinsReward = partner.BonusCoinsReward,
+                isActive = partner.IsActive
+            });
+        }
+
         [HttpGet("affiliate/{code}")]
-        public async Task<IActionResult> GetAffiliateStats(string code)
+        public async Task<IActionResult> GetAffiliateStats(string code, [FromQuery] string? token = null)
         {
             if (string.IsNullOrWhiteSpace(code))
             {
@@ -203,26 +232,92 @@ namespace PericonAPI.Controllers
 
             var cleanCode = code.Trim().ToUpperInvariant();
 
-            // Buscar si hay un usuario dueño del código
+            // 1. Buscar primero en la tabla oficial de Restaurantes / Aliados QR
+            var partner = await _context.AffiliatePartners
+                .AsNoTracking()
+                .FirstOrDefaultAsync(p => p.Code == cleanCode);
+
+            if (partner != null)
+            {
+                if (!AffiliateMetricsHelper.TokensMatch(partner.AccessToken, token))
+                {
+                    return Unauthorized(new
+                    {
+                        message = "Enlace privado inválido o sin token de acceso.",
+                        requiresToken = true,
+                        code = partner.Code,
+                        businessName = partner.BusinessName
+                    });
+                }
+
+                var partnerStats = await AffiliateMetricsHelper.BuildPartnerMetricsAsync(
+                    _context, partner, includeFullUsernames: false
+                );
+
+                return Ok(new
+                {
+                    code = partnerStats.Code,
+                    businessName = partnerStats.BusinessName,
+                    category = partnerStats.Category,
+                    bonusCoinsReward = partnerStats.BonusCoinsReward,
+                    isActive = partnerStats.IsActive,
+                    registeredPlayersCount = partnerStats.RegisteredPlayersCount,
+                    rechargedPlayersCount = partnerStats.RechargedPlayersCount,
+                    totalRechargesCount = partnerStats.TotalRechargesCount,
+                    totalRechargedBs = partnerStats.TotalRechargedBs,
+                    commissionRate = partnerStats.CommissionRate,
+                    accumulatedCommissionBs = partnerStats.AccumulatedCommissionBs,
+                    paidCommissionBs = partnerStats.PaidCommissionBs,
+                    pendingCommissionBs = partnerStats.PendingCommissionBs,
+                    payoutSchedule = "Liquidación vía Pago Móvil con el Administrador",
+                    bankAccount = !string.IsNullOrWhiteSpace(partnerStats.BankName)
+                        ? $"{partnerStats.BankName} ({partnerStats.PhoneNumber})"
+                        : partnerStats.PhoneNumber,
+                    recentPlayers = partnerStats.RecentPlayers.Select(p => new
+                    {
+                        maskedUsername = p.MaskedUsername,
+                        registeredAt = p.RegisteredAt,
+                        status = p.Status,
+                        hasRecharged = p.HasRecharged,
+                        rechargeCount = p.RechargeCount,
+                        totalRechargedBs = p.TotalRechargedBs,
+                        commissionGeneratedBs = p.CommissionGeneratedBs
+                    }),
+                    payouts = partnerStats.Payouts.Select(p => new
+                    {
+                        id = p.Id,
+                        amountBs = p.AmountBs,
+                        reference = p.Reference,
+                        notes = p.Notes,
+                        paidAt = p.PaidAt
+                    })
+                });
+            }
+
+            // 2. Fallback legado: buscar si hay un usuario dueño del código
             var owner = await _context.Users.FirstOrDefaultAsync(u =>
                 (u.ReferralCode != null && u.ReferralCode.ToUpper() == cleanCode) ||
                 u.Username.ToUpper() == cleanCode);
 
-            int ownerId = owner?.Id ?? 0;
-            string businessName = owner?.Username ?? $"Afiliado {cleanCode}";
+            if (owner == null)
+            {
+                return NotFound(new { message = "Comercio o afiliado no encontrado." });
+            }
+
+            int ownerId = owner.Id;
+            string businessName = owner.Username;
             string? bankInfo = null;
-            if (owner != null && !string.IsNullOrWhiteSpace(owner.BankName))
+            if (!string.IsNullOrWhiteSpace(owner.BankName))
             {
                 bankInfo = $"{owner.BankName} ({owner.PhoneNumber})";
             }
 
-            // Buscar usuarios que se registraron usando este código
+            // Excluir al propio dueño del conteo de jugadores referidos
             var referredUsers = await _context.Users
-                .Where(u => u.ReferredByUserId == ownerId || (u.ReferralCode != null && u.ReferralCode.ToUpper() == cleanCode))
+                .Where(u => u.Id != ownerId && (u.ReferredByUserId == ownerId || (u.ReferralCode != null && u.ReferralCode.ToUpper() == cleanCode)))
                 .OrderByDescending(u => u.CreatedAt)
                 .ToListAsync();
 
-            // También buscar en ReferralRecords
             var referralRecords = await _context.ReferralRecords
                 .Where(r => r.ReferrerUserId == ownerId || r.ReferralCode.ToUpper() == cleanCode)
                 .OrderByDescending(r => r.CreatedAt)
@@ -230,45 +325,52 @@ namespace PericonAPI.Controllers
 
             int totalPlayers = Math.Max(referredUsers.Count, referralRecords.Count);
 
-            // Calcular recargas de estos usuarios
             var referredUserIds = referredUsers.Select(u => u.Id).ToList();
             decimal totalRecharged = 0;
+            int rechargedPlayers = 0;
+            int totalRechargesCount = 0;
             if (referredUserIds.Any())
             {
-                totalRecharged = await _context.PaymentRecharges
+                var approved = await _context.PaymentRecharges
                     .Where(r => referredUserIds.Contains(r.UserId) && r.Status == "APROBADO")
-                    .SumAsync(r => r.AmountBs);
+                    .GroupBy(r => r.UserId)
+                    .Select(g => new { UserId = g.Key, Count = g.Count(), SumBs = g.Sum(x => x.AmountBs) })
+                    .ToListAsync();
+                rechargedPlayers = approved.Count;
+                totalRechargesCount = approved.Sum(x => x.Count);
+                totalRecharged = approved.Sum(x => x.SumBs);
             }
 
-            // Comisión del 3%
             decimal commissionRate = 0.03m;
             decimal accumulatedCommission = Math.Round(totalRecharged * commissionRate, 2);
 
-            var recentList = new List<AffiliatePlayerDto>();
-            foreach (var u in referredUsers.Take(15))
+            var recentList = referredUsers.Take(15).Select(u => new AffiliatePlayerDto
             {
-                recentList.Add(new AffiliatePlayerDto
-                {
-                    MaskedUsername = MaskUsername(u.Username),
-                    RegisteredAt = u.CreatedAt,
-                    Status = u.IsActive ? "Activo" : "Inactivo"
-                });
-            }
+                MaskedUsername = AffiliateMetricsHelper.MaskUsername(u.Username),
+                RegisteredAt = u.CreatedAt,
+                Status = u.IsActive ? "Activo" : "Inactivo"
+            }).ToList();
 
-            var result = new AffiliateStatsDto
+            return Ok(new
             {
-                Code = cleanCode,
-                BusinessName = businessName,
-                RegisteredPlayersCount = totalPlayers,
-                TotalRechargedBs = totalRecharged,
-                CommissionRate = commissionRate,
-                AccumulatedCommissionBs = accumulatedCommission,
-                PayoutSchedule = "Semanal (Todos los Lunes vía Pago Móvil)",
-                BankAccount = bankInfo,
-                RecentPlayers = recentList
-            };
-
-            return Ok(result);
+                code = cleanCode,
+                businessName,
+                category = "Aliado",
+                bonusCoinsReward = 100,
+                isActive = owner.IsActive,
+                registeredPlayersCount = totalPlayers,
+                rechargedPlayersCount = rechargedPlayers,
+                totalRechargesCount,
+                totalRechargedBs = totalRecharged,
+                commissionRate,
+                accumulatedCommissionBs = accumulatedCommission,
+                paidCommissionBs = 0m,
+                pendingCommissionBs = accumulatedCommission,
+                payoutSchedule = "Semanal (Todos los Lunes vía Pago Móvil)",
+                bankAccount = bankInfo,
+                recentPlayers = recentList,
+                payouts = Array.Empty<object>()
+            });
         }
     }
 }

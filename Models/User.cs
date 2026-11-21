@@ -62,6 +62,11 @@ namespace PericonAPI.Models
         public string? ReferralCode { get; set; }
         public int? ReferredByUserId { get; set; }
 
+        public int? AffiliatePartnerId { get; set; }
+
+        [MaxLength(30)]
+        public string? RegisteredAffiliateCode { get; set; }
+
         public bool HasClaimedInstagramReward { get; set; } = false;
 
         [MaxLength(50)]

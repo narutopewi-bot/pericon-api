@@ -2062,6 +2062,205 @@ namespace PericonAPI.Controllers
             });
         }
 
+        [HttpGet("affiliates")]
+        public async Task<IActionResult> GetAffiliates()
+        {
+            var partners = await _context.AffiliatePartners
+                .AsNoTracking()
+                .OrderByDescending(p => p.CreatedAt)
+                .ToListAsync();
+
+            var metricsList = new List<AffiliatePartnerMetricsDto>();
+            foreach (var partner in partners)
+            {
+                metricsList.Add(await AffiliateMetricsHelper.BuildPartnerMetricsAsync(
+                    _context, partner, includeFullUsernames: true
+                ));
+            }
+
+            return Ok(metricsList);
+        }
+
+        [HttpPost("affiliates")]
+        public async Task<IActionResult> CreateAffiliate([FromBody] CreateAffiliatePartnerDto dto)
+        {
+            if (dto == null || string.IsNullOrWhiteSpace(dto.BusinessName) || string.IsNullOrWhiteSpace(dto.Code))
+            {
+                return BadRequest(new { message = "Nombre del comercio y código QR son obligatorios." });
+            }
+
+            var cleanCode = System.Text.RegularExpressions.Regex.Replace(
+                dto.Code.Trim().ToUpperInvariant(), @"[^A-Z0-9_-]", ""
+            );
+
+            if (cleanCode.Length < 3 || cleanCode.Length > 30)
+            {
+                return BadRequest(new { message = "El código debe tener entre 3 y 30 caracteres alfanuméricos." });
+            }
+
+            if (await _context.AffiliatePartners.AnyAsync(p => p.Code == cleanCode))
+            {
+                return BadRequest(new { message = $"Ya existe un restaurante/aliado con el código '{cleanCode}'." });
+            }
+
+            if (await _context.PromoCodes.AnyAsync(p => p.Code == cleanCode))
+            {
+                return BadRequest(new { message = $"El código '{cleanCode}' ya está usado por un cupón promocional." });
+            }
+
+            decimal rate = dto.CommissionRate;
+            if (rate > 1m && rate <= 100m) rate = Math.Round(rate / 100m, 4);
+            if (rate < 0m || rate > 1m)
+            {
+                return BadRequest(new { message = "La comisión debe estar entre 0% y 100%." });
+            }
+
+            var partner = new AffiliatePartner
+            {
+                Code = cleanCode,
+                BusinessName = dto.BusinessName.Trim(),
+                Category = string.IsNullOrWhiteSpace(dto.Category) ? "Restaurante" : dto.Category.Trim(),
+                OwnerName = dto.OwnerName?.Trim(),
+                PhoneNumber = dto.PhoneNumber?.Trim(),
+                BankName = dto.BankName?.Trim(),
+                Cedula = dto.Cedula?.Trim(),
+                BonusCoinsReward = Math.Clamp(dto.BonusCoinsReward, 0, 50000),
+                CommissionRate = rate,
+                AccessToken = AffiliateMetricsHelper.GenerateAccessToken(),
+                Notes = dto.Notes?.Trim(),
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow
+            };
+
+            _context.AffiliatePartners.Add(partner);
+            await _context.SaveChangesAsync();
+
+            var metrics = await AffiliateMetricsHelper.BuildPartnerMetricsAsync(_context, partner, includeFullUsernames: true);
+            return Ok(new
+            {
+                message = $"Comercio '{partner.BusinessName}' ({partner.Code}) creado con éxito.",
+                affiliate = metrics
+            });
+        }
+
+        [HttpPut("affiliates/{id}")]
+        public async Task<IActionResult> UpdateAffiliate(int id, [FromBody] UpdateAffiliatePartnerDto dto)
+        {
+            var partner = await _context.AffiliatePartners.FindAsync(id);
+            if (partner == null)
+            {
+                return NotFound(new { message = "Comercio/aliado no encontrado." });
+            }
+
+            if (!string.IsNullOrWhiteSpace(dto.BusinessName))
+                partner.BusinessName = dto.BusinessName.Trim();
+            if (!string.IsNullOrWhiteSpace(dto.Category))
+                partner.Category = dto.Category.Trim();
+
+            partner.OwnerName = dto.OwnerName?.Trim();
+            partner.PhoneNumber = dto.PhoneNumber?.Trim();
+            partner.BankName = dto.BankName?.Trim();
+            partner.Cedula = dto.Cedula?.Trim();
+            partner.Notes = dto.Notes?.Trim();
+
+            if (dto.BonusCoinsReward.HasValue)
+                partner.BonusCoinsReward = Math.Clamp(dto.BonusCoinsReward.Value, 0, 50000);
+
+            if (dto.CommissionRate.HasValue)
+            {
+                decimal rate = dto.CommissionRate.Value;
+                if (rate > 1m && rate <= 100m) rate = Math.Round(rate / 100m, 4);
+                if (rate < 0m || rate > 1m)
+                    return BadRequest(new { message = "La comisión debe estar entre 0% y 100%." });
+                partner.CommissionRate = rate;
+            }
+
+            if (dto.IsActive.HasValue)
+                partner.IsActive = dto.IsActive.Value;
+
+            await _context.SaveChangesAsync();
+
+            var metrics = await AffiliateMetricsHelper.BuildPartnerMetricsAsync(_context, partner, includeFullUsernames: true);
+            return Ok(new
+            {
+                message = $"Comercio '{partner.BusinessName}' actualizado.",
+                affiliate = metrics
+            });
+        }
+
+        [HttpPost("affiliates/{id}/toggle")]
+        public async Task<IActionResult> ToggleAffiliate(int id)
+        {
+            var partner = await _context.AffiliatePartners.FindAsync(id);
+            if (partner == null)
+            {
+                return NotFound(new { message = "Comercio/aliado no encontrado." });
+            }
+
+            partner.IsActive = !partner.IsActive;
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                message = $"Comercio '{partner.BusinessName}' {(partner.IsActive ? "activado" : "desactivado")}.",
+                isActive = partner.IsActive
+            });
+        }
+
+        [HttpPost("affiliates/{id}/regenerate-token")]
+        public async Task<IActionResult> RegenerateAffiliateToken(int id)
+        {
+            var partner = await _context.AffiliatePartners.FindAsync(id);
+            if (partner == null)
+            {
+                return NotFound(new { message = "Comercio/aliado no encontrado." });
+            }
+
+            partner.AccessToken = AffiliateMetricsHelper.GenerateAccessToken();
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                message = $"Token de acceso regenerado para '{partner.BusinessName}'.",
+                accessToken = partner.AccessToken
+            });
+        }
+
+        [HttpPost("affiliates/{id}/payout")]
+        public async Task<IActionResult> RecordAffiliatePayout(int id, [FromBody] CreateAffiliatePayoutDto dto)
+        {
+            if (dto == null || dto.AmountBs <= 0)
+            {
+                return BadRequest(new { message = "El monto del pago debe ser mayor a 0 Bs." });
+            }
+
+            var partner = await _context.AffiliatePartners.FindAsync(id);
+            if (partner == null)
+            {
+                return NotFound(new { message = "Comercio/aliado no encontrado." });
+            }
+
+            var payout = new AffiliatePayout
+            {
+                AffiliatePartnerId = partner.Id,
+                AmountBs = Math.Round(dto.AmountBs, 2),
+                Reference = dto.Reference?.Trim(),
+                Notes = dto.Notes?.Trim(),
+                PaidAt = DateTime.UtcNow,
+                CreatedBy = "Admin"
+            };
+
+            _context.AffiliatePayouts.Add(payout);
+            await _context.SaveChangesAsync();
+
+            var metrics = await AffiliateMetricsHelper.BuildPartnerMetricsAsync(_context, partner, includeFullUsernames: true);
+            return Ok(new
+            {
+                message = $"Pago de Bs. {payout.AmountBs:N2} registrado para '{partner.BusinessName}'.",
+                affiliate = metrics
+            });
+        }
+
         [HttpPost("broadcast-announcement")]
         public async Task<IActionResult> BroadcastAnnouncement([FromBody] BroadcastDto dto)
         {
@@ -2805,5 +3004,40 @@ namespace PericonAPI.Controllers
         public string? IdCard { get; set; }
         public string? Reference { get; set; }
         public bool DeductCoins { get; set; } = true;
+    }
+
+    public class CreateAffiliatePartnerDto
+    {
+        public string Code { get; set; } = string.Empty;
+        public string BusinessName { get; set; } = string.Empty;
+        public string? Category { get; set; } = "Restaurante";
+        public string? OwnerName { get; set; }
+        public string? PhoneNumber { get; set; }
+        public string? BankName { get; set; }
+        public string? Cedula { get; set; }
+        public int BonusCoinsReward { get; set; } = 100;
+        public decimal CommissionRate { get; set; } = 0.20m;
+        public string? Notes { get; set; }
+    }
+
+    public class UpdateAffiliatePartnerDto
+    {
+        public string? BusinessName { get; set; }
+        public string? Category { get; set; }
+        public string? OwnerName { get; set; }
+        public string? PhoneNumber { get; set; }
+        public string? BankName { get; set; }
+        public string? Cedula { get; set; }
+        public int? BonusCoinsReward { get; set; }
+        public decimal? CommissionRate { get; set; }
+        public string? Notes { get; set; }
+        public bool? IsActive { get; set; }
+    }
+
+    public class CreateAffiliatePayoutDto
+    {
+        public decimal AmountBs { get; set; }
+        public string? Reference { get; set; }
+        public string? Notes { get; set; }
     }
 }
