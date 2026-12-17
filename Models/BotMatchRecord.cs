@@ -7,6 +7,7 @@ namespace PericonAPI.Models
         public int Id { get; set; }
         public int UserId { get; set; }
         public string Username { get; set; } = string.Empty;
+        public int? BotId { get; set; }
         public string BotName { get; set; } = "Pericón (Bot IA)";
         public int BetAmount { get; set; }
         public bool UserWon { get; set; }

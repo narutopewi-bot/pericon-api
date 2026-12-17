@@ -176,6 +176,8 @@ namespace PericonAPI.Hubs
 
         private static System.Threading.Timer? _matchmakingBotTimer;
 
+        private static System.Threading.Timer? _botDailyRotateTimer;
+
         private static readonly object _scavengerLock = new object();
 
 
@@ -232,8 +234,33 @@ namespace PericonAPI.Hubs
 
                 }
 
+                if (_botDailyRotateTimer == null)
+
+                {
+
+                    _botDailyRotateTimer = new System.Threading.Timer(CheckBotDailyNameRotation, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5));
+
+                    Console.WriteLine("[BotNameRotator] Centinela de rotación diaria (cada 24h) iniciado (revisión cada 5 min).");
+
+                }
+
             }
 
+        }
+
+        private static async void CheckBotDailyNameRotation(object? state)
+        {
+            if (_staticScopeFactory == null) return;
+            try
+            {
+                using var scope = _staticScopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                await BotNameRotator.EnsureDailyRotationAsync(db, force: false);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[BotNameRotator Timer Error] {ex.Message}");
+            }
         }
 
 
@@ -6347,6 +6374,8 @@ namespace PericonAPI.Hubs
                                     UserId = humanWon ? (finalWinnerDbId ?? (dbWinner?.Id ?? 0)) : (finalLoserDbId ?? (dbLoser?.Id ?? 0)),
 
                                     Username = humanWon ? (dbWinner?.Username ?? winnerName) : (dbLoser?.Username ?? loserName),
+
+                                    BotId = game.BotId > 0 ? game.BotId : (int?)null,
 
                                     BotName = !string.IsNullOrEmpty(game.NamePTwo) ? game.NamePTwo : "Cheo",
 
