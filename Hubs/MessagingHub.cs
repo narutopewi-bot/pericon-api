@@ -2973,16 +2973,19 @@ namespace PericonAPI.Hubs
                     var todayMatches = userBotMatches.Where(m => m.CreatedAt >= todayVzlaStartUtc && m.CreatedAt < todayVzlaEndUtc).ToList();
                     int userTodayNetProfit = todayMatches.Sum(m => m.CoinsWon) - todayMatches.Sum(m => m.CoinsLost);
 
-                    int currentBet = g.Coins;
-                    int allowedCoinMargin = (currentBet <= 200) ? currentBet : 0;
-                    bool isHouseMoneyAtRisk = (userNetProfitAgainstBot >= allowedCoinMargin)
-                                           || (userTodayNetProfit >= allowedCoinMargin)
-                                           || (userNetProfitAgainstBot + currentBet > allowedCoinMargin)
-                                           || (userTodayNetProfit + currentBet > allowedCoinMargin);
-
+                    int userWinsForRisk = userRecord?.Wins ?? int.MaxValue;
                     string diffModeForStreak = (effectiveDiff is "favor_jugador" or "favorecido" or "favor_40_60")
                         ? "favor_jugador"
                         : (effectiveDiff == "facil" ? "facil" : (effectiveDiff == "medio" ? "medio" : "dificil"));
+
+                    int currentBet = g.Coins;
+                    bool isHouseMoneyAtRisk = EvaluateHouseMoneyAtRisk(
+                        diffModeForStreak,
+                        currentBet,
+                        userNetProfitAgainstBot,
+                        userTodayNetProfit,
+                        userBotMatches.Count,
+                        userWinsForRisk);
 
                     var (mustFavorUser, mustFavorBot) = CalculateOrganicStreakDecision(
                         diffModeForStreak,
@@ -7029,6 +7032,41 @@ namespace PericonAPI.Hubs
             }
         }
 
+        private static bool EvaluateHouseMoneyAtRisk(
+            string mode,
+            int currentBet,
+            int userNetProfitAgainstBot,
+            int userTodayNetProfit,
+            int botMatchesCount,
+            int userWins)
+        {
+            if (mode == "facil")
+            {
+                // Regla 1 (Novato vs Experimentado):
+                // Novato (< 5 partidas contra bots Y nivel "Peón de Casona" [Wins <= 10]) -> filtro apagado.
+                bool isNovice = (botMatchesCount < 5) && (userWins <= 10);
+                if (isNovice)
+                {
+                    return false;
+                }
+
+                // Experimentado en modo facil (50/50) con Opción B:
+                // 2 apuestas de margen en todas las mesas (incluyendo 500 y 1000) para permitir 2 partidas limpias.
+                int easyAllowedMargin = currentBet * 2;
+                return (userNetProfitAgainstBot >= easyAllowedMargin)
+                    || (userTodayNetProfit >= easyAllowedMargin)
+                    || (userNetProfitAgainstBot + currentBet > easyAllowedMargin)
+                    || (userTodayNetProfit + currentBet > easyAllowedMargin);
+            }
+
+            // Modos medio / dificil conservan su blindaje financiero original:
+            int allowedCoinMargin = (currentBet <= 200) ? currentBet : 0;
+            return (userNetProfitAgainstBot >= allowedCoinMargin)
+                || (userTodayNetProfit >= allowedCoinMargin)
+                || (userNetProfitAgainstBot + currentBet > allowedCoinMargin)
+                || (userTodayNetProfit + currentBet > allowedCoinMargin);
+        }
+
         private static (bool MustFavorUser, bool MustFavorBot) CalculateOrganicStreakDecision(
             string mode,
             int consecutiveUserWins,
@@ -7075,10 +7113,15 @@ namespace PericonAPI.Hubs
             // 2. ALTERNANCIA ORGANICA TRAS 1 VICTORIA DEL USUARIO:
             if (consecutiveUserWins == 1)
             {
+                // Regla 2 (Modo facil 50/50): sin corte artificial tras 1 victoria; disputa libre la 2da.
+                if (mode == "facil")
+                {
+                    return (false, false);
+                }
+
                 double botCutProbability = mode switch
                 {
                     "favor_jugador" or "favorecido" or "favor_40_60" => 0.30, // 60-40 Che: solo 30% de corte (70% busca la 2da)
-                    "facil" => 0.50,                                          // 50-50: corte 50%
                     "medio" => 0.75,                                          // 60-40 Casa: corte 75% inmediato (frena al usuario)
                     _ => 0.85
                 };
@@ -7115,10 +7158,15 @@ namespace PericonAPI.Hubs
             // 3. ALTERNANCIA ORGANICA TRAS 1 DERROTA DEL USUARIO (1 victoria del bot):
             if (consecutiveBotWins == 1)
             {
+                // Regla 2 (Modo facil 50/50): sin alivio forzado tras 1 derrota; disputa libre la 2da.
+                if (mode == "facil")
+                {
+                    return (false, false);
+                }
+
                 double userReliefProbability = mode switch
                 {
                     "favor_jugador" or "favorecido" or "favor_40_60" => 0.70, // 60-40 Che: 70% de alivio inmediato a Che
-                    "facil" => 0.50,                                          // 50-50: alivio 50%
                     "medio" => 0.35,                                          // 60-40 Casa: solo 35% de alivio (65% busca la 2da victoria la casa)
                     _ => 0.20
                 };
@@ -7335,7 +7383,9 @@ namespace PericonAPI.Hubs
 
                     int totalGamesPlayed = 0;
 
-                    int userWins = 0;
+                    int userWins = int.MaxValue;
+
+                    int userBotMatchesCount = int.MaxValue;
 
                     string userCustomDiff = "";
 
@@ -7383,6 +7433,8 @@ namespace PericonAPI.Hubs
                             .Take(50)
 
                             .ToListAsync();
+
+                        userBotMatchesCount = userBotMatches.Count;
 
 
 
@@ -7472,28 +7524,20 @@ namespace PericonAPI.Hubs
 
 
 
-                    int currentBet = item.Bet;
-
-                    // Blindaje Financiero: Proteccion absoluta del dinero de la casa (50/50 monetario)
-
-                    // En salas pequenas (<= 200) se permite una fluctuacion de 1 apuesta para juego natural;
-
-                    // En salas medianas y altas (>= 500, 1000, 1500), el margen es CERO: nadie puede sacar ganancia neta a la casa.
-
-                    int allowedCoinMargin = (currentBet <= 200) ? currentBet : 0;
-
-                    bool isHouseMoneyAtRisk = (userNetProfitAgainstBot >= allowedCoinMargin)
-
-                                           || (userTodayNetProfit >= allowedCoinMargin)
-
-                                           || (userNetProfitAgainstBot + currentBet > allowedCoinMargin)
-
-                                           || (userTodayNetProfit + currentBet > allowedCoinMargin);
-
-                    // ALTERNANCIA ORGÁNICA DINÁMICA DE RACHAS (1-1, 2-1, 1-2, 2-2) Y BLINDAJE DE BANCA
+                    // ALTERNANCIA ORGÁNICA DINÁMICA DE RACHAS Y BLINDAJE DE BANCA (Regla 1 & Regla 2)
                     string diffModeForStreak = (effectiveDiff is "favor_jugador" or "favorecido" or "favor_40_60")
                         ? "favor_jugador"
                         : (effectiveDiff == "facil" ? "facil" : (effectiveDiff == "medio" ? "medio" : "dificil"));
+
+                    int currentBet = item.Bet;
+
+                    bool isHouseMoneyAtRisk = EvaluateHouseMoneyAtRisk(
+                        diffModeForStreak,
+                        currentBet,
+                        userNetProfitAgainstBot,
+                        userTodayNetProfit,
+                        userBotMatchesCount,
+                        userWins);
 
                     var (mustFavorUser, mustFavorBot) = CalculateOrganicStreakDecision(
                         diffModeForStreak,
@@ -10373,22 +10417,20 @@ namespace PericonAPI.Hubs
 
 
 
-                        int currentBet = newgame.Coins;
-
-                        int allowedCoinMargin = (currentBet <= 200) ? currentBet : 0;
-
-                        bool isHouseMoneyAtRisk = (userNetProfitAgainstBot >= allowedCoinMargin)
-
-                                               || (userTodayNetProfit >= allowedCoinMargin)
-
-                                               || (userNetProfitAgainstBot + currentBet > allowedCoinMargin)
-
-                                               || (userTodayNetProfit + currentBet > allowedCoinMargin);
-
-                        // ALTERNANCIA ORGÁNICA DINÁMICA DE RACHAS (1-1, 2-1, 1-2, 2-2) Y BLINDAJE DE BANCA EN SOLITARIO
+                        // ALTERNANCIA ORGÁNICA DINÁMICA DE RACHAS Y BLINDAJE DE BANCA EN SOLITARIO (Regla 1 & Regla 2)
                         string diffModeForStreak = isFavoredDiff
                             ? "favor_jugador"
                             : (effectiveDiff == "facil" ? "facil" : (effectiveDiff == "medio" ? "medio" : "dificil"));
+
+                        int currentBet = newgame.Coins;
+                        int solUserWins = userRecord?.Wins ?? int.MaxValue;
+                        bool isHouseMoneyAtRisk = EvaluateHouseMoneyAtRisk(
+                            diffModeForStreak,
+                            currentBet,
+                            userNetProfitAgainstBot,
+                            userTodayNetProfit,
+                            userBotMatches.Count,
+                            solUserWins);
 
                         var (solMustFavorUser, solMustFavorBot) = CalculateOrganicStreakDecision(
                             diffModeForStreak,
