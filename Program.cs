@@ -283,6 +283,8 @@ using (var scope = app.Services.CreateScope())
             ");
         }
         catch { }
+
+        try { db.Database.ExecuteSqlRaw("ALTER TABLE BotMatchRecords ADD COLUMN BotId INTEGER NULL;"); } catch { }
     }
     else
     {
@@ -401,6 +403,7 @@ using (var scope = app.Services.CreateScope())
                     ""CreatedAt"" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
                 );
             ");
+            db.Database.ExecuteSqlRaw(@"ALTER TABLE ""BotMatchRecords"" ADD COLUMN IF NOT EXISTS ""BotId"" INTEGER NULL;");
         }
         catch { }
 
@@ -1051,6 +1054,17 @@ using (var scope = app.Services.CreateScope())
                     anyBotAdded = true;
                 }
             }
+            if (anyBotAdded) db.SaveChanges();
+        }
+
+        // Rotación automática diaria (cada 24 horas) de nombres visibles para los bots virtuales
+        try
+        {
+            await BotNameRotator.EnsureDailyRotationAsync(db, force: false);
+        }
+        catch (Exception rotEx)
+        {
+            Console.WriteLine($"[BotNameRotator Startup Warn] {rotEx.Message}");
         }
 
         // Restauración y resguardo del historial de partidas vs bots desde MatchBetRecords si BotMatchRecords está vacío

@@ -250,7 +250,9 @@ namespace PericonAPI.Controllers
 
             var result = bots.Select(b =>
             {
-                var matches = botMatches.Where(m => m.BotName.Equals(b.Username, StringComparison.OrdinalIgnoreCase)).ToList();
+                var matches = botMatches.Where(m =>
+                    (m.BotId.HasValue && m.BotId.Value == b.Id) ||
+                    (!m.BotId.HasValue && m.BotName.Equals(b.Username, StringComparison.OrdinalIgnoreCase))).ToList();
                 int totalMatches = matches.Count;
                 int botWins = matches.Count(m => !m.UserWon);
                 int botLosses = matches.Count(m => m.UserWon);
@@ -349,7 +351,7 @@ namespace PericonAPI.Controllers
             }
 
             var pvpMatches = await _context.MatchBetRecords
-                .Where(m => m.PlayerTwoName.ToLower() == oldName.ToLower())
+                .Where(m => m.IsBotMatch && m.PlayerTwoName.ToLower() == oldName.ToLower())
                 .ToListAsync();
             foreach (var pm in pvpMatches)
             {
@@ -367,6 +369,63 @@ namespace PericonAPI.Controllers
                 botId = bot.Id,
                 oldName,
                 newName = cleanName
+            });
+        }
+
+        [HttpGet("virtual-bots/rotation-status")]
+        public async Task<IActionResult> GetVirtualBotsRotationStatus()
+        {
+            var status = await BotNameRotator.GetStatusAsync(_context);
+            return Ok(status);
+        }
+
+        [HttpPost("virtual-bots/rotate-now")]
+        public async Task<IActionResult> RotateVirtualBotsNow()
+        {
+            var result = await BotNameRotator.EnsureDailyRotationAsync(_context, force: true);
+            return Ok(new
+            {
+                success = result.Rotated,
+                message = result.Message,
+                changes = result.Changes.Select(c => new { botId = c.BotId, oldName = c.OldName, newName = c.NewName }),
+                status = result.Status
+            });
+        }
+
+        public class ToggleBotAutoRotateRequest
+        {
+            public bool Enabled { get; set; }
+        }
+
+        [HttpPost("virtual-bots/rotation-toggle")]
+        public async Task<IActionResult> ToggleVirtualBotsAutoRotate([FromBody] ToggleBotAutoRotateRequest request)
+        {
+            var setting = await _context.SystemSettings.FirstOrDefaultAsync(s => s.Key == BotNameRotator.SettingEnabledKey);
+            var val = request.Enabled ? "true" : "false";
+            if (setting == null)
+            {
+                _context.SystemSettings.Add(new SystemSetting
+                {
+                    Key = BotNameRotator.SettingEnabledKey,
+                    Value = val,
+                    UpdatedAt = DateTime.UtcNow
+                });
+            }
+            else
+            {
+                setting.Value = val;
+                setting.UpdatedAt = DateTime.UtcNow;
+            }
+            await _context.SaveChangesAsync();
+
+            var status = await BotNameRotator.GetStatusAsync(_context);
+            return Ok(new
+            {
+                success = true,
+                message = request.Enabled
+                    ? "Cambio automático de nombres cada 24h activado."
+                    : "Cambio automático de nombres cada 24h pausado.",
+                status
             });
         }
 
