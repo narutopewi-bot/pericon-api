@@ -819,6 +819,169 @@ namespace PericonAPI.Models
         /// 3. Garantiza que el bot gane sin dejar al usuario con una mano 'muerta' de cartas basura,
         ///    provocando la sensación psicológica de 'casi gano' y manteniendo la emoción del juego.
         /// </summary>
+        /// <summary>
+        /// Regla 2 (Modo facil 50/50): Corte de racha reforzando ÚNICAMENTE al Bot desde el mazo.
+        /// NUNCA modifica, degrada ni intercambia las cartas del jugador humano (CardsOne).
+        /// </summary>
+        private void ApplyBotOnlyStreakBreak(int lifeId)
+        {
+            if (Deck?.Package == null || Deck.Package.Count < 5 || Life == null || Life.Id < 0)
+                return;
+
+            if (CardsOne.Count != 3 || CardsTwo.Count != 3)
+                return;
+
+            var userTrumpPowers = CardsOne
+                .Select(c => EvaluateCard(c.Id, lifeId))
+                .Where(p => p >= 11)
+                .OrderByDescending(p => p)
+                .ToList();
+
+            bool TryGiveBotCard(Card? picked, Func<Card, bool> canReplace)
+            {
+                if (picked == null) return false;
+                int weakestIdx = -1;
+                int lowestPower = int.MaxValue;
+                int lowestFace = int.MaxValue;
+                for (int i = 0; i < CardsTwo.Count; i++)
+                {
+                    if (!canReplace(CardsTwo[i])) continue;
+                    int p = EvaluateCard(CardsTwo[i].Id, lifeId);
+                    int f = SpanishCards.GetFaceValue(CardsTwo[i].Id);
+                    if (p < lowestPower || (p == lowestPower && f < lowestFace))
+                    {
+                        lowestPower = p;
+                        lowestFace = f;
+                        weakestIdx = i;
+                    }
+                }
+                if (weakestIdx < 0) return false;
+
+                Card oldBotCard = CardsTwo[weakestIdx];
+                Deck.Package.Remove(picked);
+                Deck.Package.Add(oldBotCard);
+                CardsTwo[weakestIdx] = picked;
+                return true;
+            }
+
+            if (userTrumpPowers.Count == 0)
+            {
+                // Humano sin triunfos: 1 triunfo modesto/medio al Bot para ganar limpio sin humillar
+                if (!CardsTwo.Any(c => EvaluateCard(c.Id, lifeId) >= 11))
+                {
+                    var modest = Deck.Package
+                        .Where(c => c.Id != 4 && c.Id != 33 && EvaluateCard(c.Id, lifeId) >= 12 && EvaluateCard(c.Id, lifeId) <= 20)
+                        .ToList();
+                    if (modest.Count > 0)
+                    {
+                        TryGiveBotCard(modest[Random.Shared.Next(modest.Count)], c => EvaluateCard(c.Id, lifeId) < 11);
+                    }
+                }
+            }
+            else
+            {
+                int topUserPower = userTrumpPowers[0];
+
+                // 1) Asegurar que el Bot tenga un triunfo estrictamente superior al mejor del humano (si existe en el mazo)
+                if (CardsTwo.Max(c => EvaluateCard(c.Id, lifeId)) <= topUserPower)
+                {
+                    var nonSupremeBeaters = Deck.Package
+                        .Where(c => c.Id != 4 && c.Id != 33 && EvaluateCard(c.Id, lifeId) > topUserPower)
+                        .OrderBy(c => EvaluateCard(c.Id, lifeId))
+                        .ToList();
+
+                    Card? beater = null;
+                    if (nonSupremeBeaters.Count > 0)
+                    {
+                        beater = nonSupremeBeaters[Random.Shared.Next(Math.Min(3, nonSupremeBeaters.Count))];
+                    }
+                    else
+                    {
+                        // Solo recurrir a 5 de Oro (4) o 4 de Bastos (33) individual si ninguna otra carta supera a topUserPower
+                        bool botHas4Or33 = CardsTwo.Any(c => c.Id == 4 || c.Id == 33);
+                        if (!botHas4Or33)
+                        {
+                            beater = Deck.Package
+                                .Where(c => EvaluateCard(c.Id, lifeId) > topUserPower)
+                                .OrderBy(c => EvaluateCard(c.Id, lifeId))
+                                .FirstOrDefault();
+                        }
+                    }
+
+                    if (beater != null)
+                    {
+                        TryGiveBotCard(beater, c => EvaluateCard(c.Id, lifeId) <= topUserPower);
+                    }
+                }
+
+                // 2) Asegurar un 2do triunfo competitivo para el Bot (buscando superar el 2do triunfo del humano si tiene 2+)
+                int targetSecondPower = userTrumpPowers.Count >= 2 ? userTrumpPowers[1] : 14;
+                int botTrumpsAboveTarget = CardsTwo.Count(c => EvaluateCard(c.Id, lifeId) > targetSecondPower);
+                if (botTrumpsAboveTarget < 2)
+                {
+                    var secondCandidates = Deck.Package
+                        .Where(c => c.Id != 4 && c.Id != 33 && EvaluateCard(c.Id, lifeId) > targetSecondPower)
+                        .OrderBy(c => EvaluateCard(c.Id, lifeId))
+                        .ToList();
+
+                    if (secondCandidates.Count == 0)
+                    {
+                        secondCandidates = Deck.Package
+                            .Where(c => c.Id != 4 && c.Id != 33 && EvaluateCard(c.Id, lifeId) >= 15)
+                            .OrderByDescending(c => EvaluateCard(c.Id, lifeId))
+                            .ToList();
+                    }
+
+                    if (secondCandidates.Count > 0)
+                    {
+                        Card secondPick = secondCandidates[Random.Shared.Next(Math.Min(4, secondCandidates.Count))];
+                        int botBestPower = CardsTwo.Max(c => EvaluateCard(c.Id, lifeId));
+                        TryGiveBotCard(secondPick, c => EvaluateCard(c.Id, lifeId) < botBestPower && EvaluateCard(c.Id, lifeId) <= targetSecondPower);
+                    }
+                }
+            }
+
+            SanitizeBotCards(lifeId);
+            Console.WriteLine($"[BotOnlyStreakBreak] Refuerzo exclusivo al Bot para {NamePOne} (CardsOne intactas): TriunfosUser={userTrumpPowers.Count}, TriunfosBot={CardsTwo.Count(c => EvaluateCard(c.Id, lifeId) >= 11)}");
+        }
+
+        /// <summary>
+        /// Regla 3 Opción B (Modo facil 50/50): Si un jugador va perdiendo por 3+ puntos en 0..7 pts
+        /// y sacó 0 triunfos, le da 1 triunfo modesto/intermedio del mazo SIN tocar las cartas del rival.
+        /// </summary>
+        private void ApplyGentleTrailingBoost(List<Card> targetHand, int lifeId)
+        {
+            if (targetHand == null || targetHand.Count != 3 || Deck?.Package == null || Deck.Package.Count < 3 || Life == null || Life.Id < 0)
+                return;
+
+            if (targetHand.Any(c => EvaluateCard(c.Id, lifeId) >= 11))
+                return;
+
+            var midTrumps = Deck.Package
+                .Where(c => c.Id != 4 && c.Id != 33 && EvaluateCard(c.Id, lifeId) >= 14 && EvaluateCard(c.Id, lifeId) <= 21)
+                .ToList();
+
+            if (midTrumps.Count == 0) return;
+
+            int weakestIdx = 0;
+            int minFace = int.MaxValue;
+            for (int i = 0; i < targetHand.Count; i++)
+            {
+                int face = SpanishCards.GetFaceValue(targetHand[i].Id);
+                if (face < minFace)
+                {
+                    minFace = face;
+                    weakestIdx = i;
+                }
+            }
+
+            Card chosen = midTrumps[Random.Shared.Next(midTrumps.Count)];
+            Card oldCard = targetHand[weakestIdx];
+            Deck.Package.Remove(chosen);
+            Deck.Package.Add(oldCard);
+            targetHand[weakestIdx] = chosen;
+        }
+
         private void ApplySubtleHouseStreakBreak(int lifeId)
         {
             if (Deck?.Package == null || Deck.Package.Count < 5 || Life == null || Life.Id < 0)
@@ -2273,10 +2436,18 @@ namespace PericonAPI.Models
                     EnsureVipPlayableTrumps(CardsOne, Life.Id);
                     SanitizeBotCards(Life.Id);
                 }
-                // 2. BLINDAJE PRIORITARIO DE BANCA: Corte estricto de racha de victorias (max 2) con maxima sutileza (2 bazas a 1)
+                // 2. BLINDAJE PRIORITARIO DE BANCA: En modo facil refuerza solo al Bot sin quitar cartas al humano;
+                // en modos medio/dificil conserva ApplySubtleHouseStreakBreak original.
                 else if (MustFavorBotToBreakStreak)
                 {
-                    ApplySubtleHouseStreakBreak(Life.Id);
+                    if (activeBotDiff == "facil")
+                    {
+                        ApplyBotOnlyStreakBreak(Life.Id);
+                    }
+                    else
+                    {
+                        ApplySubtleHouseStreakBreak(Life.Id);
+                    }
                 }
                 else if (isPlayerFavored)
                 {
@@ -2370,26 +2541,24 @@ namespace PericonAPI.Models
 
                         }
 
-                        else // facil (50-50 SOBERANO)
+                        else // facil (50-50 SOBERANO — Regla 3 Opción B)
 
                         {
 
-                            // 50% de las manos defensa sutil, 50% distribución realista (50-50 real)
-
-                            if (Random.Shared.NextDouble() < 0.50)
-
+                            // Cero robo de cartas (sin ApplyDiscreetHouseDefense).
+                            // - En 0..7 pts: ligero empujón del mazo al que vaya perdiendo por 3+ pts (sin tocar al rival).
+                            // - En 8+ pts o Tumba (LethalCloser): 100% azar limpio.
+                            var easyPhase = GetCurrentPhase();
+                            if (easyPhase != MatchDramatizationPhase.LethalCloser)
                             {
-
-                                ApplyDiscreetHouseDefense(Life.Id);
-
-                            }
-
-                            else
-
-                            {
-
-                                ApplyRealisticBotDistribution("facil");
-
+                                if (PointsOne - PointsTwo >= 3)
+                                {
+                                    ApplyGentleTrailingBoost(CardsTwo, Life.Id);
+                                }
+                                else if (PointsTwo - PointsOne >= 3)
+                                {
+                                    ApplyGentleTrailingBoost(CardsOne, Life.Id);
+                                }
                             }
 
                         }
@@ -2778,10 +2947,18 @@ namespace PericonAPI.Models
                     EnsureVipPlayableTrumps(CardsOne, Life.Id);
                     SanitizeBotCards(Life.Id);
                 }
-                // 2. BLINDAJE PRIORITARIO DE BANCA: Corte estricto de racha de victorias (max 2) con maxima sutileza (2 bazas a 1)
+                // 2. BLINDAJE PRIORITARIO DE BANCA: En modo facil refuerza solo al Bot sin quitar cartas al humano;
+                // en modos medio/dificil conserva ApplySubtleHouseStreakBreak original.
                 else if (MustFavorBotToBreakStreak)
                 {
-                    ApplySubtleHouseStreakBreak(Life.Id);
+                    if (activeBotDiffRound == "facil")
+                    {
+                        ApplyBotOnlyStreakBreak(Life.Id);
+                    }
+                    else
+                    {
+                        ApplySubtleHouseStreakBreak(Life.Id);
+                    }
                 }
                 else if (isPlayerFavoredRound)
                 {
@@ -2836,13 +3013,55 @@ namespace PericonAPI.Models
 
                     {
 
-                        // PARTIDA RECREATIVA / NORMAL: MODULACIÓN DINÁMICA POR FASES SEGÚN EL MODO SOBERANO
+                        if (diff == "facil")
 
-                        var phase = GetCurrentPhase();
+                        {
+
+                            // REGLA 3 (OPCIÓN B — MODO FACIL 50/50):
+
+                            // Cero robo de cartas (sin ApplyDiscreetHouseDefense).
+
+                            // - En 0..7 pts: ligero empujón del mazo al que vaya perdiendo por 3+ pts (sin tocar al rival).
+
+                            // - En 8+ pts o Tumba (LethalCloser): 100% azar limpio.
+
+                            var easyPhase = GetCurrentPhase();
+
+                            if (easyPhase != MatchDramatizationPhase.LethalCloser)
+
+                            {
+
+                                if (PointsOne - PointsTwo >= 3)
+
+                                {
+
+                                    ApplyGentleTrailingBoost(CardsTwo, Life.Id);
+
+                                }
+
+                                else if (PointsTwo - PointsOne >= 3)
+
+                                {
+
+                                    ApplyGentleTrailingBoost(CardsOne, Life.Id);
+
+                                }
+
+                            }
+
+                        }
+
+                        else
+
+                        {
+
+                            // PARTIDA RECREATIVA / NORMAL: MODULACIÓN DINÁMICA POR FASES (MODOS MEDIO / DIFICIL INTACTOS)
+
+                            var phase = GetCurrentPhase();
 
 
 
-                        switch (phase)
+                            switch (phase)
 
                         {
 
@@ -3085,7 +3304,9 @@ namespace PericonAPI.Models
 
                                 }
 
-                                break;
+                                    break;
+
+                            }
 
                         }
 

@@ -2775,7 +2775,7 @@ namespace PericonAPI.Controllers
                     cleanDigits = "58" + cleanDigits;
                 }
 
-                var customMsg = $"¡Hola {c.username}! Saludos de parte de El Pericón Criollo 🌵. Felicitaciones por tus victorias en el juego 🏆. Te acabamos de recargar 300 MONEDAS DE CORTESÍA en tu cuenta para que sigas compitiendo en el Ranking Diario con premios en Pago Móvil 💸. ¡Entra ya a disfrutarlas!: https://pericon.lat";
+                var customMsg = $"¡Hola {c.username}! Saludos de parte de El Pericón Criollo 🌵. Felicitaciones por tus victorias en el juego 🏆. Te acabamos de recargar 300 MONEDAS DE CORTESÍA en tu cuenta para que compitas en el Ranking Diario (¡ahora con solo 2 victorias clasificas para cobrar monedas y premios en Pago Móvil 💸!). ¡Entra ya!: https://pericon.lat";
 
                 return new
                 {
@@ -2842,6 +2842,55 @@ namespace PericonAPI.Controllers
                 bonusCoins = user.BonusCoins,
                 reactivatedAt = user.LastReactivatedAt.Value.ToString("yyyy-MM-dd HH:mm"),
                 message = $"Se acreditaron con éxito +{amount} monedas de reactivación a @{user.Username}."
+            });
+        }
+
+        [HttpPost("reactivation/credit-batch")]
+        public async Task<IActionResult> CreditBatchReactivation([FromBody] CreditBatchReactivationDto request)
+        {
+            if (request == null || request.UserIds == null || request.UserIds.Count == 0)
+            {
+                return BadRequest(new { success = false, message = "Debes indicar al menos un usuario para acreditar el bono." });
+            }
+
+            int amount = request.BonusCoins > 0 ? request.BonusCoins : 300;
+            var ids = request.UserIds.Distinct().Take(50).ToList();
+            var eligibleUsers = await _context.Users
+                .Where(u => ids.Contains(u.Id) && !u.IsVirtualBot && !u.IsAdmin && u.ReactivationCount == 0 && u.LastReactivatedAt == null)
+                .ToListAsync();
+
+            if (eligibleUsers.Count == 0)
+            {
+                return BadRequest(new { success = false, message = "Ninguno de los usuarios seleccionados está pendiente por reactivar." });
+            }
+
+            var nowUtc = DateTime.UtcNow;
+            var credited = new List<object>();
+
+            foreach (var u in eligibleUsers)
+            {
+                u.Coins += amount;
+                u.BonusCoins += amount;
+                u.LastReactivatedAt = nowUtc;
+                u.ReactivationCount = 1;
+                credited.Add(new
+                {
+                    userId = u.Id,
+                    username = u.Username,
+                    newCoins = u.Coins,
+                    bonusCoins = u.BonusCoins
+                });
+            }
+
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                success = true,
+                creditedCount = credited.Count,
+                reactivatedAt = nowUtc.ToString("yyyy-MM-dd HH:mm"),
+                credited,
+                message = $"Se acreditaron +{amount} monedas de reactivación a {credited.Count} jugador(es) del lote."
             });
         }
 
@@ -2995,6 +3044,12 @@ namespace PericonAPI.Controllers
     public class CreditReactivationDto
     {
         public int UserId { get; set; }
+        public int BonusCoins { get; set; } = 300;
+    }
+
+    public class CreditBatchReactivationDto
+    {
+        public List<int> UserIds { get; set; } = new();
         public int BonusCoins { get; set; } = 300;
     }
 

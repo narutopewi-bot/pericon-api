@@ -580,7 +580,7 @@ namespace PericonAPI.Controllers
                     new { rank = 2, prize = 300, label = "Subcampeón (30%)" },
                     new { rank = 3, prize = 200, label = "Tercer Gallo (20%)" }
                 },
-                minWinsRequired = 5,
+                minWinsRequired = 2,
                 secondsRemaining,
                 yesterdayDate = yesterdayStr,
                 yesterdayWinners = yesterdayRewards.Select(r => new
@@ -604,9 +604,9 @@ namespace PericonAPI.Controllers
                 bool alreadySettled = await _context.DailyLeaderboardRewards.AnyAsync(r => r.RewardDate == yesterdayStr);
                 if (alreadySettled) return;
 
-                // Buscar el Top 3 de ayer con mínimo 5 victorias
+                // Buscar el Top 3 de ayer con mínimo 2 victorias
                 var yesterdayWinners = await _context.Users
-                    .Where(u => u.IsActive && !u.IsVirtualBot && u.Username != "Guardian" && u.DailyWins >= 5 && u.LastDailyWinDate != null && u.LastDailyWinDate.Value.Date == yesterdayDate)
+                    .Where(u => u.IsActive && !u.IsVirtualBot && u.Username != "Guardian" && u.DailyWins >= 2 && u.LastDailyWinDate != null && u.LastDailyWinDate.Value.Date == yesterdayDate)
                     .OrderByDescending(u => u.DailyWins)
                     .ThenByDescending(u => u.Coins)
                     .Take(3)
