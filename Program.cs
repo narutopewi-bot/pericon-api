@@ -93,6 +93,7 @@ builder.Services.AddSwaggerGen();
 builder.Services.AddHttpClient();
 builder.Services.AddScoped<INotificationService, NotificationService>();
 builder.Services.AddSingleton<ITesoroPagosService, TesoroPagosService>();
+builder.Services.AddSingleton<IFcmPushService, FcmPushService>();
 
 var app = builder.Build();
 
@@ -525,6 +526,49 @@ using (var scope = app.Services.CreateScope())
         {
             Console.WriteLine($"[Startup] Error inicializando EmailVerificationCodes: {ex.Message}");
         }
+    }
+
+    // Migración automática: Tokens Push FCM (pantalla bloqueada en APK/Android)
+    try
+    {
+        if (db.Database.IsSqlite())
+        {
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS DevicePushTokens (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    UserId INTEGER NULL,
+                    Username TEXT NOT NULL DEFAULT '',
+                    IsAdmin INTEGER NOT NULL DEFAULT 0,
+                    FcmToken TEXT NOT NULL,
+                    DeviceId TEXT NULL,
+                    Platform TEXT NOT NULL DEFAULT 'android',
+                    CreatedAt TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL
+                );
+            ");
+            db.Database.ExecuteSqlRaw(@"CREATE UNIQUE INDEX IF NOT EXISTS IX_DevicePushTokens_FcmToken ON DevicePushTokens(FcmToken);");
+        }
+        else
+        {
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS ""DevicePushTokens"" (
+                    ""Id"" SERIAL PRIMARY KEY,
+                    ""UserId"" INT NULL,
+                    ""Username"" VARCHAR(100) NOT NULL DEFAULT '',
+                    ""IsAdmin"" BOOLEAN NOT NULL DEFAULT FALSE,
+                    ""FcmToken"" VARCHAR(512) NOT NULL,
+                    ""DeviceId"" VARCHAR(128) NULL,
+                    ""Platform"" VARCHAR(20) NOT NULL DEFAULT 'android',
+                    ""CreatedAt"" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                    ""UpdatedAt"" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+            ");
+            db.Database.ExecuteSqlRaw(@"CREATE UNIQUE INDEX IF NOT EXISTS ""IX_DevicePushTokens_FcmToken"" ON ""DevicePushTokens""(""FcmToken"");");
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[Startup] Error inicializando DevicePushTokens: {ex.Message}");
     }
 
     // Migración automática: Restaurantes / Aliados QR (AffiliatePartners, AffiliatePayouts, Users.AffiliatePartnerId)

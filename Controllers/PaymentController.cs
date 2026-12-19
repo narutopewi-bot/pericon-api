@@ -16,14 +16,16 @@ namespace PericonAPI.Controllers
         private readonly IWebHostEnvironment _env;
         private readonly INotificationService _notificationService;
         private readonly ITesoroPagosService _tesoroPagosService;
+        private readonly IFcmPushService _fcmPush;
         private readonly IHubContext<MessagingHub> _hubContext;
 
-        public PaymentController(AppDbContext context, IWebHostEnvironment env, INotificationService notificationService, ITesoroPagosService tesoroPagosService, IHubContext<MessagingHub> hubContext)
+        public PaymentController(AppDbContext context, IWebHostEnvironment env, INotificationService notificationService, ITesoroPagosService tesoroPagosService, IFcmPushService fcmPush, IHubContext<MessagingHub> hubContext)
         {
             _context = context;
             _env = env;
             _notificationService = notificationService;
             _tesoroPagosService = tesoroPagosService;
+            _fcmPush = fcmPush;
             _hubContext = hubContext;
         }
 
@@ -189,6 +191,28 @@ namespace PericonAPI.Controllers
                 isAutoApproved,
                 bankMsg
             );
+
+            _ = _fcmPush.SendToAdminsAsync(
+                isAutoApproved
+                    ? $"✅ Recarga auto-aprobada · Bs. {recharge.AmountBs:N2}"
+                    : $"💰 Nueva recarga pendiente · Bs. {recharge.AmountBs:N2}",
+                $"{user.Username} reportó Ref: {recharge.Reference} ({recharge.CoinsAmount:N0} monedas).",
+                "RECHARGE",
+                "/admin",
+                recharge.Id
+            );
+
+            if (isAutoApproved)
+            {
+                _ = _fcmPush.SendToUserAsync(
+                    user.Id,
+                    "✅ ¡Recarga acreditada!",
+                    $"Se acreditaron {recharge.CoinsAmount:N0} monedas a tu cuenta al instante.",
+                    "RECHARGE_APPROVED",
+                    "/desk",
+                    recharge.Id
+                );
+            }
 
             var rechargeAlertTs = DateTime.UtcNow.ToString("o");
             _ = _hubContext.Clients.Group("Admins").SendAsync("ReceiveAdminAlert", new
@@ -394,6 +418,28 @@ namespace PericonAPI.Controllers
                 isAutoApproved,
                 bankMsg
             );
+
+            _ = _fcmPush.SendToAdminsAsync(
+                isAutoApproved
+                    ? $"✅ Recarga auto-aprobada · Bs. {recharge.AmountBs:N2}"
+                    : $"💰 Nueva recarga pendiente · Bs. {recharge.AmountBs:N2}",
+                $"{user.Username} reportó Ref: {recharge.Reference} ({recharge.CoinsAmount:N0} monedas).",
+                "RECHARGE",
+                "/admin",
+                recharge.Id
+            );
+
+            if (isAutoApproved)
+            {
+                _ = _fcmPush.SendToUserAsync(
+                    user.Id,
+                    "✅ ¡Recarga acreditada!",
+                    $"Se acreditaron {recharge.CoinsAmount:N0} monedas a tu cuenta al instante.",
+                    "RECHARGE_APPROVED",
+                    "/desk",
+                    recharge.Id
+                );
+            }
 
             var rechargeAlertTs = DateTime.UtcNow.ToString("o");
             _ = _hubContext.Clients.Group("Admins").SendAsync("ReceiveAdminAlert", new
@@ -805,6 +851,14 @@ namespace PericonAPI.Controllers
                 withdrawal.IdCard
             );
 
+            _ = _fcmPush.SendToAdminsAsync(
+                $"💸 Nuevo retiro solicitado · Bs. {withdrawal.AmountBs:N2}",
+                $"{user.Username} solicitó {withdrawal.CoinsAmount:N0} monedas a {withdrawal.BankName}.",
+                "WITHDRAWAL",
+                "/admin",
+                withdrawal.Id
+            );
+
             var withdrawalAlertTs = DateTime.UtcNow.ToString("o");
             _ = _hubContext.Clients.Group("Admins").SendAsync("ReceiveAdminAlert", new
             {
@@ -1057,6 +1111,12 @@ namespace PericonAPI.Controllers
                 })
                 .FirstOrDefaultAsync();
 
+            var totalFeedbacks = await _context.PlayerFeedbacks.CountAsync();
+            var latestFeedback = await _context.PlayerFeedbacks
+                .OrderByDescending(f => f.Id)
+                .Select(f => new { f.Id, f.Username, f.Rating, f.Category, f.Message })
+                .FirstOrDefaultAsync();
+
             bool isAutoApproved = latestRecharge != null && (
                 latestRecharge.Status == "APROBADO" ||
                 (!string.IsNullOrEmpty(latestRecharge.AdminNotes) && latestRecharge.AdminNotes.Contains("Tesoro Pagos"))
@@ -1066,6 +1126,7 @@ namespace PericonAPI.Controllers
             {
                 pendingRecharges,
                 pendingWithdrawals,
+                totalFeedbacks,
 
                 // Datos de la última recarga general (sea aprobada automáticamente o pendiente)
                 latestRechargeId = latestRecharge != null ? latestRecharge.Id : 0,
@@ -1085,6 +1146,14 @@ namespace PericonAPI.Controllers
                 latestWithdrawalStatus = latestWithdrawal != null ? latestWithdrawal.Status : "",
                 latestWithdrawalBank = latestWithdrawal != null ? latestWithdrawal.BankName : "",
                 latestWithdrawalPhone = latestWithdrawal != null ? latestWithdrawal.PhoneNumber : "",
+
+                latestFeedbackId = latestFeedback != null ? latestFeedback.Id : 0,
+                latestFeedbackUser = latestFeedback != null ? latestFeedback.Username : "",
+                latestFeedbackRating = latestFeedback != null ? latestFeedback.Rating : 0,
+                latestFeedbackCategory = latestFeedback != null ? (latestFeedback.Category ?? "General") : "",
+                latestFeedbackMessage = latestFeedback != null
+                    ? (latestFeedback.Message.Length > 100 ? latestFeedback.Message.Substring(0, 100) + "..." : latestFeedback.Message)
+                    : "",
 
                 timestamp = DateTime.UtcNow
             });

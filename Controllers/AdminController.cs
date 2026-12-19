@@ -15,11 +15,13 @@ namespace PericonAPI.Controllers
     {
         private readonly AppDbContext _context;
         private readonly IHubContext<MessagingHub> _hubContext;
+        private readonly IFcmPushService _fcmPush;
 
-        public AdminController(AppDbContext context, IHubContext<MessagingHub> hubContext)
+        public AdminController(AppDbContext context, IHubContext<MessagingHub> hubContext, IFcmPushService fcmPush)
         {
             _context = context;
             _hubContext = hubContext;
+            _fcmPush = fcmPush;
         }
 
         [HttpGet("stats")]
@@ -1062,6 +1064,15 @@ namespace PericonAPI.Controllers
 
             await _context.SaveChangesAsync();
 
+            _ = _fcmPush.SendToUserAsync(
+                recharge.User.Id,
+                "✅ ¡Recarga aprobada!",
+                $"Se acreditaron {recharge.CoinsAmount:N0} monedas a tu cuenta. ¡A jugar!",
+                "RECHARGE_APPROVED",
+                "/desk",
+                recharge.Id
+            );
+
             return Ok(new
             {
                 id = recharge.Id,
@@ -1093,6 +1104,15 @@ namespace PericonAPI.Controllers
             recharge.ProcessedAt = VenezuelaTime.Now;
 
             await _context.SaveChangesAsync();
+
+            _ = _fcmPush.SendToUserAsync(
+                recharge.UserId,
+                "⚠️ Recarga rechazada",
+                recharge.AdminNotes ?? "No pudimos verificar tu comprobante. Revisa los datos e intenta de nuevo.",
+                "RECHARGE_REJECTED",
+                "/desk",
+                recharge.Id
+            );
 
             return Ok(new
             {
@@ -1360,6 +1380,15 @@ namespace PericonAPI.Controllers
 
             await _context.SaveChangesAsync();
 
+            _ = _fcmPush.SendToUserAsync(
+                withdrawal.UserId,
+                "💸 ¡Retiro pagado!",
+                $"Tu retiro de Bs. {withdrawal.AmountBs:N2} fue enviado por Pago Móvil (Ref: {withdrawal.AdminReference}).",
+                "WITHDRAWAL_PAID",
+                "/desk",
+                withdrawal.Id
+            );
+
             return Ok(new
             {
                 id = withdrawal.Id,
@@ -1422,6 +1451,17 @@ namespace PericonAPI.Controllers
             }
 
             await _context.SaveChangesAsync();
+
+            _ = _fcmPush.SendToUserAsync(
+                withdrawal.UserId,
+                isConfiscated ? "🚫 Retiro anulado" : "⚠️ Retiro devuelto",
+                isConfiscated
+                    ? $"Tu retiro #{withdrawal.Id} fue anulado por irregularidades."
+                    : $"Tu retiro fue rechazado y se reintegraron {refunded:N0} monedas a tu saldo.",
+                "WITHDRAWAL_REJECTED",
+                "/desk",
+                withdrawal.Id
+            );
 
             return Ok(new
             {
