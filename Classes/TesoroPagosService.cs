@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text.RegularExpressions;
@@ -23,11 +22,6 @@ namespace PericonAPI.Classes
         private readonly IConfiguration _config;
         private readonly SemaphoreSlim _lock = new(1, 1);
 
-        private CookieContainer _cookieContainer = new();
-        private HttpClient _httpClient;
-        private DateTime _lastSessionTime = DateTime.MinValue;
-        private bool _isAuthenticated = false;
-
         private const string BASE_URL = "https://tesoropagos.bt.com.ve";
         private const string SUCURSAL_DEFAULT = "01597001";
         private const string CAJA_DEFAULT = "03";
@@ -37,14 +31,13 @@ namespace PericonAPI.Classes
         {
             _logger = logger;
             _config = config;
-            _httpClient = CreateHttpClient();
         }
 
-        private HttpClient CreateHttpClient()
+        private HttpClient CreateFreshHttpClient()
         {
             var handler = new HttpClientHandler
             {
-                CookieContainer = _cookieContainer,
+                CookieContainer = new CookieContainer(),
                 UseCookies = true,
                 AllowAutoRedirect = true,
                 ServerCertificateCustomValidationCallback = (sender, cert, chain, sslPolicyErrors) => true
@@ -61,13 +54,6 @@ namespace PericonAPI.Classes
             client.DefaultRequestHeaders.Add("Accept-Language", "es-ES,es;q=0.9");
 
             return client;
-        }
-
-        private void ResetClient()
-        {
-            _cookieContainer = new CookieContainer();
-            _httpClient = CreateHttpClient();
-            _isAuthenticated = false;
         }
 
         private string ExtractBankCode(string? bank)
@@ -102,134 +88,159 @@ namespace PericonAPI.Classes
             return amount.ToString("N2", new CultureInfo("es-VE"));
         }
 
-        private async Task<bool> EnsureAuthenticatedAsync()
+        private static string? ExtractAlertText(string html)
         {
-            // Si la sesión tiene menos de 2.5 minutos y ya autenticó, la consideramos activa
-            if (_isAuthenticated && (DateTime.UtcNow - _lastSessionTime).TotalMinutes < 2.5)
+            var match = Regex.Match(html, @"role=""alert""[^>]*>([\s\S]*?)</div>", RegexOptions.IgnoreCase);
+            if (!match.Success) return null;
+            var text = Regex.Replace(match.Groups[1].Value, @"<[^>]+>", " ");
+            text = Regex.Replace(text, @"\s+", " ").Trim();
+            return string.IsNullOrWhiteSpace(text) ? null : text;
+        }
+
+        private static string? ExtractLogoutToken(string html)
+        {
+            var logoutMatch = Regex.Match(html, @"id=""logout-form""[^>]*>[\s\S]*?name=""_token""\s+value=""([^""]+)""", RegexOptions.IgnoreCase);
+            if (logoutMatch.Success) return logoutMatch.Groups[1].Value;
+            var anyToken = Regex.Match(html, @"name=""_token""\s+value=""([^""]+)""");
+            return anyToken.Success ? anyToken.Groups[1].Value : null;
+        }
+
+        private async Task<(bool Ok, string? ErrorAlert, string? LogoutToken)> LoginSessionAsync(HttpClient client, string sucursal, string caja, string password)
+        {
+            _logger.LogInformation("[TesoroPagos] Iniciando sesión en Banco del Tesoro (Sucursal {Sucursal}, Caja {Caja})...", sucursal, caja);
+
+            var loginGetResp = await client.GetAsync("/login");
+            var loginHtml = await loginGetResp.Content.ReadAsStringAsync();
+
+            var tokenMatch = Regex.Match(loginHtml, @"name=""_token""\s+value=""([^""]+)""");
+            if (!tokenMatch.Success)
             {
-                return true;
+                _logger.LogWarning("[TesoroPagos] No se encontró token CSRF en /login");
+                return (false, null, null);
             }
 
+            using var postContent = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                { "_token", tokenMatch.Groups[1].Value },
+                { "security_code", sucursal },
+                { "box_number", caja },
+                { "password", password }
+            });
+            using var postReq = new HttpRequestMessage(HttpMethod.Post, "/login") { Content = postContent };
+            postReq.Headers.Referrer = new Uri($"{BASE_URL}/login");
+            postReq.Headers.TryAddWithoutValidation("Origin", BASE_URL);
+
+            var loginPostResp = await client.SendAsync(postReq);
+            var postHtml = await loginPostResp.Content.ReadAsStringAsync();
+            var finalUri = loginPostResp.RequestMessage?.RequestUri?.ToString() ?? "";
+
+            if (finalUri.Contains("dashboard", StringComparison.OrdinalIgnoreCase) ||
+                finalUri.Contains("pago-movil", StringComparison.OrdinalIgnoreCase) ||
+                postHtml.Contains("form-confirmacion-pago", StringComparison.OrdinalIgnoreCase) ||
+                postHtml.Contains("btn-validar-pago", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation("[TesoroPagos] ¡Sesión iniciada con éxito en Caja {Caja}!", caja);
+                return (true, null, ExtractLogoutToken(postHtml));
+            }
+
+            var alertText = ExtractAlertText(postHtml);
+            _logger.LogWarning("[TesoroPagos] Caja {Caja} rechazó login (URL: {Url}, Alerta: {Alerta})",
+                caja, finalUri, alertText ?? "sin detalle");
+            return (false, alertText, null);
+        }
+
+        private async Task LogoutSessionAsync(HttpClient client, string caja, string? knownToken)
+        {
             try
             {
-                var sucursal = _config["TesoroPagos:Sucursal"] ?? SUCURSAL_DEFAULT;
-                var caja = _config["TesoroPagos:Caja"] ?? CAJA_DEFAULT;
-                var password = _config["TesoroPagos:Password"] ?? PASSWORD_DEFAULT;
-
-                _logger.LogInformation("[TesoroPagos] Iniciando sesión para Sucursal {Sucursal}, Caja {Caja}...", sucursal, caja);
-
-                // 1. Obtener página de login para CSRF token
-                var loginGetResp = await _httpClient.GetAsync("/login");
-                var loginHtml = await loginGetResp.Content.ReadAsStringAsync();
-
-                var tokenMatch = Regex.Match(loginHtml, @"name=""_token"" value=""([^""]+)""");
-                if (!tokenMatch.Success)
+                var token = knownToken;
+                if (string.IsNullOrWhiteSpace(token))
                 {
-                    _logger.LogWarning("[TesoroPagos] No se pudo encontrar token CSRF en página de login");
-                    return false;
+                    var pmCheck = await client.GetAsync("/pago-movil");
+                    var pmBody = await pmCheck.Content.ReadAsStringAsync();
+                    token = ExtractLogoutToken(pmBody);
                 }
-                var csrfToken = tokenMatch.Groups[1].Value;
 
-                // 2. Enviar POST login
-                var postContent = new FormUrlEncodedContent(new Dictionary<string, string>
+                if (string.IsNullOrWhiteSpace(token))
                 {
-                    { "_token", csrfToken },
-                    { "security_code", sucursal },
-                    { "box_number", caja },
-                    { "password", password }
+                    _logger.LogWarning("[TesoroPagos] No se encontró CSRF token para cerrar sesión en Caja {Caja}", caja);
+                    return;
+                }
+
+                using var logoutContent = new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    { "_token", token }
                 });
+                using var logoutReq = new HttpRequestMessage(HttpMethod.Post, "/logout") { Content = logoutContent };
+                logoutReq.Headers.Referrer = new Uri($"{BASE_URL}/pago-movil");
+                logoutReq.Headers.TryAddWithoutValidation("Origin", BASE_URL);
 
-                var loginPostResp = await _httpClient.PostAsync("/login", postContent);
-                var postHtml = await loginPostResp.Content.ReadAsStringAsync();
-
-                if (postHtml.Contains("La caja ya tiene una sesión activa", StringComparison.OrdinalIgnoreCase))
-                {
-                    _logger.LogInformation("[TesoroPagos] La caja ya tiene sesión activa. Verificando acceso directo...");
-                    // Si ya tiene sesión activa, intentamos acceder a /pago-movil
-                    var testPm = await _httpClient.GetAsync("/pago-movil");
-                    var testHtml = await testPm.Content.ReadAsStringAsync();
-                    if (testHtml.Contains("form-confirmacion-pago") || testHtml.Contains("btn-validar-pago"))
-                    {
-                        _isAuthenticated = true;
-                        _lastSessionTime = DateTime.UtcNow;
-                        return true;
-                    }
-                }
-
-                if (loginPostResp.RequestMessage?.RequestUri?.ToString().Contains("dashboard") == true ||
-                    loginPostResp.RequestMessage?.RequestUri?.ToString().Contains("pago-movil") == true ||
-                    postHtml.Contains("form-confirmacion-pago") ||
-                    postHtml.Contains("btn-validar-pago"))
-                {
-                    _logger.LogInformation("[TesoroPagos] Sesión iniciada con éxito");
-                    _isAuthenticated = true;
-                    _lastSessionTime = DateTime.UtcNow;
-                    return true;
-                }
-
-                // Verificar si llegó al dashboard
-                var checkDashboard = await _httpClient.GetAsync("/pago-movil");
-                var checkHtml = await checkDashboard.Content.ReadAsStringAsync();
-                if (checkHtml.Contains("form-confirmacion-pago") || checkHtml.Contains("btn-validar-pago"))
-                {
-                    _logger.LogInformation("[TesoroPagos] Acceso confirmado a /pago-movil");
-                    _isAuthenticated = true;
-                    _lastSessionTime = DateTime.UtcNow;
-                    return true;
-                }
-
-                _logger.LogWarning("[TesoroPagos] No se pudo validar la sesión tras el login");
-                return false;
+                var logoutRes = await client.SendAsync(logoutReq);
+                _logger.LogInformation("[TesoroPagos] Sesión cerrada automáticamente en Caja {Caja} (HTTP {Status}).", caja, (int)logoutRes.StatusCode);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "[TesoroPagos] Error en EnsureAuthenticatedAsync");
-                return false;
+                _logger.LogError(ex, "[TesoroPagos] Error cerrando sesión en Caja {Caja}", caja);
             }
         }
 
         public async Task<(bool Success, bool Approved, string Message)> ValidatePaymentAsync(decimal amountBs, string? originBank, string? originPhone, string reference)
         {
             await _lock.WaitAsync();
+            var sucursal = (_config["TesoroPagos:Sucursal"] ?? SUCURSAL_DEFAULT).Trim();
+            var caja = (_config["TesoroPagos:Caja"] ?? CAJA_DEFAULT).Trim();
+            var password = (_config["TesoroPagos:Password"] ?? PASSWORD_DEFAULT).Trim();
+
+            using var client = CreateFreshHttpClient();
+            bool loggedIn = false;
+            string? logoutToken = null;
+
             try
             {
-                bool authOk = await EnsureAuthenticatedAsync();
-                if (!authOk)
+                var auth = await LoginSessionAsync(client, sucursal, caja, password);
+                logoutToken = auth.LogoutToken;
+
+                if (!auth.Ok)
                 {
-                    // Si falló por sesión desfasada, reiniciamos el cliente y reintentamos una vez
-                    ResetClient();
-                    authOk = await EnsureAuthenticatedAsync();
-                    if (!authOk)
+                    var alertUpper = (auth.ErrorAlert ?? "").ToUpperInvariant();
+                    if (alertUpper.Contains("SESION ABIERTA") || alertUpper.Contains("SESIÓN ACTIVA") || alertUpper.Contains("SESION ACTIVA"))
                     {
-                        return (false, false, "No se pudo establecer conexión segura con el Banco del Tesoro");
+                        return (false, false, $"La Caja {caja} de Banco del Tesoro reporta una sesión abierta ({auth.ErrorAlert}). Cierra la sesión activa o registra el comprobante para revisión.");
                     }
+
+                    return (false, false, !string.IsNullOrWhiteSpace(auth.ErrorAlert)
+                        ? $"Banco del Tesoro respondió: {auth.ErrorAlert}"
+                        : "No se pudo establecer conexión segura con el Banco del Tesoro");
                 }
+
+                loggedIn = true;
 
                 var cleanBank = ExtractBankCode(originBank);
                 var cleanPhone = CleanPhone(originPhone);
                 var cleanRef = CleanReference(reference);
                 var cleanAmount = FormatAmount(amountBs);
 
-                _logger.LogInformation("[TesoroPagos] Validando pago: Monto={Monto}, Banco={Banco}, Teléfono={Telefono}, Ref={Ref}",
-                    cleanAmount, cleanBank, cleanPhone, cleanRef);
+                _logger.LogInformation("[TesoroPagos] Validando pago (Caja {Caja}): Monto={Monto}, Banco={Banco}, Teléfono={Telefono}, Ref={Ref}",
+                    caja, cleanAmount, cleanBank, cleanPhone, cleanRef);
 
-                // 1. Obtener CSRF token fresco de la página /pago-movil
-                var pmResp = await _httpClient.GetAsync("/pago-movil");
+                // 1. Obtener CSRF token fresco de /pago-movil
+                var pmResp = await client.GetAsync("/pago-movil");
                 var pmHtml = await pmResp.Content.ReadAsStringAsync();
+                logoutToken = ExtractLogoutToken(pmHtml) ?? logoutToken;
 
-                var formTokenMatch = Regex.Match(pmHtml, @"id=""form-confirmacion-pago""[^>]*>.*?name=""_token"" value=""([^""]+)""", RegexOptions.Singleline);
-                string formToken = formTokenMatch.Success 
-                    ? formTokenMatch.Groups[1].Value 
-                    : Regex.Match(pmHtml, @"<meta name=""csrf-token"" content=""([^""]+)""").Groups[1].Value;
+                var formTokenMatch = Regex.Match(pmHtml, @"id=""form-confirmacion-pago""[^>]*>.*?name=""_token""\s+value=""([^""]+)""", RegexOptions.Singleline);
+                string formToken = formTokenMatch.Success
+                    ? formTokenMatch.Groups[1].Value
+                    : Regex.Match(pmHtml, @"<meta\s+name=""csrf-token""\s+content=""([^""]+)""", RegexOptions.IgnoreCase).Groups[1].Value;
 
-                if (string.IsNullOrWhiteSpace(formToken))
+                if (string.IsNullOrWhiteSpace(formToken) || pmResp.RequestMessage?.RequestUri?.ToString().Contains("login", StringComparison.OrdinalIgnoreCase) == true)
                 {
                     _logger.LogWarning("[TesoroPagos] No se pudo obtener el token de formulario en /pago-movil");
                     return (false, false, "Error obteniendo token de validación bancario");
                 }
 
                 // 2. Enviar validación a /pago-movil
-                var valContent = new FormUrlEncodedContent(new Dictionary<string, string>
+                using var valContent = new FormUrlEncodedContent(new Dictionary<string, string>
                 {
                     { "_token", formToken },
                     { "monto", cleanAmount },
@@ -237,9 +248,13 @@ namespace PericonAPI.Classes
                     { "telefono", cleanPhone },
                     { "referencia", cleanRef }
                 });
+                using var valReq = new HttpRequestMessage(HttpMethod.Post, "/pago-movil") { Content = valContent };
+                valReq.Headers.Referrer = new Uri($"{BASE_URL}/pago-movil");
+                valReq.Headers.TryAddWithoutValidation("Origin", BASE_URL);
 
-                var valResp = await _httpClient.PostAsync("/pago-movil", valContent);
+                var valResp = await client.SendAsync(valReq);
                 var valHtml = await valResp.Content.ReadAsStringAsync();
+                logoutToken = ExtractLogoutToken(valHtml) ?? logoutToken;
 
                 _logger.LogInformation("[TesoroPagos] Respuesta HTTP de validación: {Status}, longitud {Length}", valResp.StatusCode, valHtml.Length);
 
@@ -251,7 +266,6 @@ namespace PericonAPI.Classes
                     return (true, false, "Pago no encontrado en Banco del Tesoro. Verifica el monto, banco emisor y referencia.");
                 }
 
-                // Si contiene indicadores de éxito o aprobación
                 if (valHtml.Contains("Confirmado", StringComparison.OrdinalIgnoreCase) ||
                     valHtml.Contains("Aprobado", StringComparison.OrdinalIgnoreCase) ||
                     valHtml.Contains("Exitoso", StringComparison.OrdinalIgnoreCase) ||
@@ -262,14 +276,12 @@ namespace PericonAPI.Classes
                     return (true, true, "Pago móvil confirmado y verificado con éxito en Banco del Tesoro");
                 }
 
-                // Si la sesión expiró justo en este momento
                 if (valHtml.Contains("Sesión Expirada", StringComparison.OrdinalIgnoreCase) ||
                     valHtml.Contains("sesion expirada", StringComparison.OrdinalIgnoreCase) ||
-                    valResp.RequestMessage?.RequestUri?.ToString().Contains("login") == true)
+                    valResp.RequestMessage?.RequestUri?.ToString().Contains("login", StringComparison.OrdinalIgnoreCase) == true)
                 {
-                    _logger.LogWarning("[TesoroPagos] Sesión expiró durante la consulta. Reiniciando...");
-                    _isAuthenticated = false;
-                    return (false, false, "Sesión bancaria renovándose. Por favor intenta de nuevo en unos segundos.");
+                    _logger.LogWarning("[TesoroPagos] Sesión expiró durante la consulta.");
+                    return (false, false, "La sesión bancaria se renovó. Por favor intenta de nuevo en unos segundos.");
                 }
 
                 _logger.LogWarning("[TesoroPagos] Respuesta indeterminada de Tesoro Pagos para Ref {Ref}. Guardado para revisión", cleanRef);
@@ -282,6 +294,10 @@ namespace PericonAPI.Classes
             }
             finally
             {
+                if (loggedIn)
+                {
+                    await LogoutSessionAsync(client, caja, logoutToken);
+                }
                 _lock.Release();
             }
         }
