@@ -11900,6 +11900,93 @@ namespace PericonAPI.Hubs
                             await Clients.Caller.SendAsync("RoomFull1v1", new { message = "No estás asignado a esta mesa del torneo. Solo los dos jugadores del cruce pueden entrar." });
                             return;
                         }
+
+                        // Modo prueba de torneos con bots: si el rival asignado es un bot virtual, iniciar partida real 1vs1 contra ese bot inmediatamente
+                        int? opponentDbId = (match.PlayerOneId == callerUserId || (!string.IsNullOrWhiteSpace(match.PlayerOneUsername) && match.PlayerOneUsername.Equals(playerName.Trim(), StringComparison.OrdinalIgnoreCase)))
+                            ? match.PlayerTwoId
+                            : match.PlayerOneId;
+
+                        if (opponentDbId.HasValue && opponentDbId.Value > 0)
+                        {
+                            var opponentUser = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == opponentDbId.Value);
+                            if (opponentUser != null && opponentUser.IsVirtualBot)
+                            {
+                                string botConnId = $"BOT_{opponentUser.Id}";
+                                GamePlayOneVsOne? existingBotGame = null;
+                                lock (games)
+                                {
+                                    existingBotGame = games.FirstOrDefault(g =>
+                                        g != null && g.IsActive && !g.IsFinished && !g.HasPaidOut &&
+                                        g.IsBotMatch && string.Equals(g.RoomName, roomKey, StringComparison.OrdinalIgnoreCase));
+                                    if (existingBotGame != null)
+                                    {
+                                        existingBotGame.IdPOne = callerId;
+                                        existingBotGame.P1DisconnectedAt = null;
+                                    }
+                                }
+
+                                GamePlayOneVsOne botGame;
+                                if (existingBotGame != null)
+                                {
+                                    botGame = existingBotGame;
+                                }
+                                else
+                                {
+                                    botGame = new GamePlayOneVsOne(callerId, botConnId)
+                                    {
+                                        Coins = 0, // Entrada ya descontada al inscribirse en el torneo
+                                        IsBotMatch = true,
+                                        BotId = opponentUser.Id,
+                                        BotDifficulty = (GamePlayOneVsOne.BotDifficultyMode ?? "medio").Trim().ToLowerInvariant(),
+                                        NamePOne = playerName,
+                                        NamePTwo = opponentUser.Username,
+                                        UserIdPOne = callerUserId > 0 ? callerUserId.ToString() : userId,
+                                        UserIdPTwo = opponentUser.Id.ToString(),
+                                        RoomName = roomKey,
+                                        IsFriendlyRoom = false,
+                                        IsActive = true
+                                    };
+
+                                    Random botRng = new Random();
+                                    int botStartP = botRng.Next(2) == 0 ? 1 : 2;
+                                    botGame.HandStarter = botStartP;
+                                    botGame.PlayerTurn = (botStartP == 1);
+                                    botGame.HandCount = 1;
+                                    botGame.Deck.RandomCards();
+
+                                    lock (games)
+                                    {
+                                        botGame.Id = botGame.GenerateSeed(games);
+                                        botGame.ShuffleCards_1vs1();
+                                        games.Add(botGame);
+                                    }
+                                }
+
+                                lock (rooms1v1Lock)
+                                {
+                                    rooms1v1[roomKey] = new Room1v1Session
+                                    {
+                                        RoomName = roomKey,
+                                        Bet = 0,
+                                        GameStarted = true,
+                                        GameId = botGame.Id
+                                    };
+                                }
+
+                                await Groups.AddToGroupAsync(callerId, $"game1vs1_{botGame.Id}");
+
+                                GameMessage botMsgP1 = new GameMessage
+                                {
+                                    game = botGame.Id,
+                                    order = 99,
+                                    content = $"{callerId}|{playerName}|{botConnId}|{opponentUser.Username}|1"
+                                };
+
+                                Console.WriteLine($"[TournamentBot] Partida de torneo iniciada en {roomKey}: {playerName} vs Bot '{opponentUser.Username}' (Juego #{botGame.Id})");
+                                await Clients.Client(callerId).SendAsync("MatchFound", botMsgP1);
+                                return;
+                            }
+                        }
                     }
                     else
                     {

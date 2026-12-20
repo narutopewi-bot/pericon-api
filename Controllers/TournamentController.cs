@@ -300,6 +300,12 @@ namespace PericonAPI.Controllers
 
             await _context.SaveChangesAsync();
 
+            // Si el torneo se llenó con bots de prueba, auto-resolver cruces Bot vs Bot
+            if (tournament.Status == "Semifinal")
+            {
+                await AutoResolveBotVsBotMatchesAsync(tournament.Id);
+            }
+
             return Ok(new
             {
                 message = "¡Inscripción exitosa al torneo!",
@@ -393,6 +399,37 @@ namespace PericonAPI.Controllers
                     UpdatedAt = DateTime.UtcNow
                 });
             }
+            else if (participants.Count == 3)
+            {
+                // 3 Jugadores: participants[0] recibe pase directo (BYE) a la Final (PlayerTwo,
+                // para que el ganador de la Semifinal MatchIndex=0 llene PlayerOne automáticamente en MessagingHub).
+                tournament.Status = "Semifinal";
+                tournament.MaxParticipants = 3;
+
+                _context.TournamentMatches.Add(new TournamentMatch
+                {
+                    TournamentId = tournament.Id,
+                    Round = "Semifinal",
+                    MatchIndex = 0,
+                    PlayerOneId = participants[1].UserId,
+                    PlayerOneUsername = participants[1].Username,
+                    PlayerTwoId = participants[2].UserId,
+                    PlayerTwoUsername = participants[2].Username,
+                    Status = "EnJuego",
+                    UpdatedAt = DateTime.UtcNow
+                });
+
+                _context.TournamentMatches.Add(new TournamentMatch
+                {
+                    TournamentId = tournament.Id,
+                    Round = "Final",
+                    MatchIndex = 0,
+                    PlayerTwoId = participants[0].UserId,
+                    PlayerTwoUsername = participants[0].Username,
+                    Status = "Pendiente",
+                    UpdatedAt = DateTime.UtcNow
+                });
+            }
             else
             {
                 // 2 Jugadores: Cruce directo a la Gran Final
@@ -415,6 +452,9 @@ namespace PericonAPI.Controllers
 
             await _context.SaveChangesAsync();
 
+            // Si alguna semifinal es Bot vs Bot, resolverla automáticamente para que el bot ganador avance a la Final
+            await AutoResolveBotVsBotMatchesAsync(tournament.Id);
+
             return Ok(new
             {
                 message = "¡Torneo iniciado exitosamente! Las mesas están listas para jugar.",
@@ -422,6 +462,214 @@ namespace PericonAPI.Controllers
                 tournamentId = tournament.Id,
                 participantsCount = participants.Count
             });
+        }
+
+        [HttpPost("fill-bots")]
+        public async Task<IActionResult> FillTournamentWithBots([FromBody] StartTournamentDto? dto)
+        {
+            if (!PericonAPI.Classes.AdminSecurity.IsAuthorizedAdmin(Request))
+            {
+                return Unauthorized(new { message = "Solo el administrador autorizado puede agregar bots de prueba." });
+            }
+
+            Tournament? tournament = null;
+            if (dto != null && dto.TournamentId > 0)
+            {
+                tournament = await _context.Tournaments.FindAsync(dto.TournamentId);
+            }
+            tournament ??= await _context.Tournaments.OrderByDescending(t => t.Id).FirstOrDefaultAsync();
+
+            if (tournament == null)
+            {
+                return NotFound(new { message = "No se encontró ningún torneo activo." });
+            }
+
+            if (tournament.Status != "Inscripciones")
+            {
+                return BadRequest(new { message = $"No se pueden agregar bots porque el torneo ya está en fase: {tournament.Status}." });
+            }
+
+            var existing = await _context.TournamentParticipants
+                .Where(p => p.TournamentId == tournament.Id)
+                .OrderBy(p => p.SlotIndex)
+                .ToListAsync();
+
+            int needed = tournament.MaxParticipants - existing.Count;
+            if (needed <= 0)
+            {
+                return BadRequest(new { message = "El torneo ya está completo." });
+            }
+
+            // En modo prueba dejamos 1 cupo si todavía no hay ningún humano para que el Admin pueda inscribirse,
+            // o rellenamos exactamente hasta 3 bots máximo si hay 0 inscritos.
+            int humanCount = existing.Count;
+            int maxBotsToAdd = (humanCount == 0 && needed >= 4) ? 3 : needed;
+
+            var existingUserIds = existing.Select(p => p.UserId).ToHashSet();
+            var availableBots = await _context.Users
+                .Where(u => u.IsVirtualBot && u.IsActive && !existingUserIds.Contains(u.Id))
+                .OrderBy(u => u.Id)
+                .Take(maxBotsToAdd)
+                .ToListAsync();
+
+            if (availableBots.Count == 0)
+            {
+                return BadRequest(new { message = "No hay bots virtuales activos disponibles en la base de datos." });
+            }
+
+            int nextSlot = existing.Count;
+            foreach (var bot in availableBots)
+            {
+                _context.TournamentParticipants.Add(new TournamentParticipant
+                {
+                    TournamentId = tournament.Id,
+                    UserId = bot.Id,
+                    Username = bot.Username,
+                    AvatarUrl = bot.AvatarUrl ?? "/avatar.png",
+                    SlotIndex = nextSlot++,
+                    JoinedAt = DateTime.UtcNow
+                });
+            }
+
+            tournament.CurrentParticipants = nextSlot;
+            tournament.TotalPot = tournament.CurrentParticipants * tournament.BuyInCoins;
+            tournament.HouseCommission = (int)Math.Round(tournament.TotalPot * 0.10);
+
+            await _context.SaveChangesAsync();
+
+            // Si ya se completó el cupo (ej: 1 humano + 3 bots), arrancar llaves automáticamente
+            if (tournament.CurrentParticipants >= tournament.MaxParticipants)
+            {
+                var allParticipants = await _context.TournamentParticipants
+                    .Where(p => p.TournamentId == tournament.Id)
+                    .OrderBy(p => p.SlotIndex)
+                    .ToListAsync();
+
+                var oldMatches = await _context.TournamentMatches.Where(m => m.TournamentId == tournament.Id).ToListAsync();
+                _context.TournamentMatches.RemoveRange(oldMatches);
+
+                tournament.Status = "Semifinal";
+                tournament.StartedAt = DateTime.UtcNow;
+
+                for (int i = 0; i < 2 && (i * 2 + 1) < allParticipants.Count; i++)
+                {
+                    var p1 = allParticipants[i * 2];
+                    var p2 = allParticipants[i * 2 + 1];
+                    _context.TournamentMatches.Add(new TournamentMatch
+                    {
+                        TournamentId = tournament.Id,
+                        Round = "Semifinal",
+                        MatchIndex = i,
+                        PlayerOneId = p1.UserId,
+                        PlayerOneUsername = p1.Username,
+                        PlayerTwoId = p2.UserId,
+                        PlayerTwoUsername = p2.Username,
+                        Status = "EnJuego",
+                        UpdatedAt = DateTime.UtcNow
+                    });
+                }
+
+                _context.TournamentMatches.Add(new TournamentMatch
+                {
+                    TournamentId = tournament.Id,
+                    Round = "Final",
+                    MatchIndex = 0,
+                    Status = "Pendiente",
+                    UpdatedAt = DateTime.UtcNow
+                });
+
+                await _context.SaveChangesAsync();
+                await AutoResolveBotVsBotMatchesAsync(tournament.Id);
+
+                return Ok(new
+                {
+                    message = $"Se agregaron {availableBots.Count} bot(s) y el torneo arrancó. ¡Ya puedes entrar a tu mesa!",
+                    addedBots = availableBots.Select(b => b.Username).ToList(),
+                    status = tournament.Status,
+                    currentParticipants = tournament.CurrentParticipants
+                });
+            }
+
+            return Ok(new
+            {
+                message = $"Se agregaron {availableBots.Count} bot(s) de prueba ({string.Join(", ", availableBots.Select(b => b.Username))}). Ahora inscríbete con la clave del torneo para jugar.",
+                addedBots = availableBots.Select(b => b.Username).ToList(),
+                status = tournament.Status,
+                currentParticipants = tournament.CurrentParticipants
+            });
+        }
+
+        private async Task AutoResolveBotVsBotMatchesAsync(int tournamentId)
+        {
+            var botIds = await _context.Users
+                .Where(u => u.IsVirtualBot)
+                .Select(u => u.Id)
+                .ToListAsync();
+            var botSet = botIds.ToHashSet();
+
+            var matches = await _context.TournamentMatches
+                .Where(m => m.TournamentId == tournamentId && m.Round == "Semifinal" && m.Status == "EnJuego")
+                .ToListAsync();
+
+            var finalMatch = await _context.TournamentMatches
+                .FirstOrDefaultAsync(m => m.TournamentId == tournamentId && m.Round == "Final");
+
+            var tournament = await _context.Tournaments.FindAsync(tournamentId);
+            bool changed = false;
+            var rng = new Random();
+
+            foreach (var m in matches)
+            {
+                if (m.PlayerOneId.HasValue && m.PlayerTwoId.HasValue &&
+                    botSet.Contains(m.PlayerOneId.Value) && botSet.Contains(m.PlayerTwoId.Value))
+                {
+                    bool p1Wins = rng.Next(2) == 0;
+                    int winId = p1Wins ? m.PlayerOneId.Value : m.PlayerTwoId.Value;
+                    string winName = p1Wins ? (m.PlayerOneUsername ?? "Bot") : (m.PlayerTwoUsername ?? "Bot");
+                    int loseId = p1Wins ? m.PlayerTwoId.Value : m.PlayerOneId.Value;
+
+                    m.WinnerId = winId;
+                    m.WinnerUsername = winName;
+                    m.Status = "Finalizado";
+                    m.UpdatedAt = DateTime.UtcNow;
+
+                    var loserPart = await _context.TournamentParticipants
+                        .FirstOrDefaultAsync(p => p.TournamentId == tournamentId && p.UserId == loseId);
+                    if (loserPart != null)
+                    {
+                        loserPart.IsEliminated = true;
+                        loserPart.EliminatedInRound = "Semifinal";
+                    }
+
+                    if (finalMatch != null)
+                    {
+                        if (m.MatchIndex == 0)
+                        {
+                            finalMatch.PlayerOneId = winId;
+                            finalMatch.PlayerOneUsername = winName;
+                        }
+                        else
+                        {
+                            finalMatch.PlayerTwoId = winId;
+                            finalMatch.PlayerTwoUsername = winName;
+                        }
+
+                        if (finalMatch.PlayerOneId.HasValue && finalMatch.PlayerTwoId.HasValue && tournament != null)
+                        {
+                            finalMatch.Status = "EnJuego";
+                            finalMatch.UpdatedAt = DateTime.UtcNow;
+                            tournament.Status = "Final";
+                        }
+                    }
+
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                await _context.SaveChangesAsync();
+            }
         }
 
         [HttpPost("reset-pilot")]
@@ -446,7 +694,7 @@ namespace PericonAPI.Controllers
                 if (tourneyById.TryGetValue(p.TournamentId, out var t) && t.Status != "Finalizado" && t.BuyInCoins > 0)
                 {
                     var dbUser = await _context.Users.FindAsync(p.UserId);
-                    if (dbUser != null)
+                    if (dbUser != null && !dbUser.IsVirtualBot)
                     {
                         dbUser.Coins += t.BuyInCoins;
                         refundedUsers++;
