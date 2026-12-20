@@ -285,7 +285,8 @@ namespace PericonAPI.Hubs
 
 
 
-        private static List<GamePlayOneVsOne> games = new List<GamePlayOneVsOne>(); 
+        private static List<GamePlayOneVsOne> games = new List<GamePlayOneVsOne>();
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> _botActingGames = new(); 
 
         private static List<GamePlayTwoVsTwo> games2vs2 = new List<GamePlayTwoVsTwo>(); 
 
@@ -3478,26 +3479,16 @@ namespace PericonAPI.Hubs
 
 
 
-            // Proactividad Anti-Stuck: Si es partida contra bot y el bot está en su turno sin jugar por >3s, rescatarlo de inmediato
-
-            if (games[numg].IsBotMatch && !games[numg].PlayerTurn && !games[numg].IsFinished && games[numg].IsActive)
-
+            // Proactividad Anti-Stuck: Si es partida contra bot y el bot está en su turno sin jugar por >6s (sin ejecución activa), rescatarlo
+            if (games[numg].IsBotMatch && !games[numg].PlayerTurn && !games[numg].IsFinished && games[numg].IsActive && !_botActingGames.ContainsKey(gameId))
             {
-
                 var botDelay = (DateTime.UtcNow - games[numg].LastTurnActionAt).TotalSeconds;
-
-                if (botDelay >= 3)
-
+                if (botDelay >= 6)
                 {
-
                     Console.WriteLine($"[SyncTable1vs1] Rescatando bot '{games[numg].NamePTwo}' inactivo por {botDelay:F1}s en juego {gameId}...");
-
                     games[numg].LastTurnActionAt = DateTime.UtcNow;
-
                     _ = Task.Run(async () => await ExecuteBotMove1vs1(gameId));
-
                 }
-
             }
 
 
@@ -3532,42 +3523,32 @@ namespace PericonAPI.Hubs
 
 
 
+            int callerPlayerNum = isCallerP1 ? 1 : 2;
+            bool hasLeadMove = games[numg].CurrentLeadMove != null;
+            bool isOpponentLead = hasLeadMove && games[numg].LeadPlayer != callerPlayerNum;
+
             await Clients.Client(Context.ConnectionId).SendAsync("GameStateSync1vs1", new
-
             {
-
                 gameId = gameId,
-
                 isPlayerOne = isCallerP1,
-
                 pointsOwn = myPoints,
-
                 pointsOpp = oppPoints,
-
                 isMyTurn = isMyTurn,
-
                 currentStake = games[numg].CurrentStake > 0 ? games[numg].CurrentStake : 1,
-
                 lastStakeAsker = games[numg].LastStakeAsker,
-
-                hasLeadMove = games[numg].CurrentLeadMove != null,
-
+                hasLeadMove = hasLeadMove,
+                leadPlayer = games[numg].LeadPlayer,
+                isOpponentLead = isOpponentLead,
+                isHandTransitioning = games[numg].IsHandTransitioning,
+                lifeCardId = games[numg].Life?.Id ?? -1,
                 leadMove = games[numg].CurrentLeadMove,
-
                 pendingAsk = games[numg].PendingAsk369Message
-
             });
 
-
-
-            if (games[numg].CurrentLeadMove != null)
-
+            if (isOpponentLead && games[numg].CurrentLeadMove != null)
             {
-
-                Console.WriteLine($"[SyncTable1vs1] Sincronizando carta activa de mesa hacia {Context.ConnectionId}: {games[numg].CurrentLeadMove.content}");
-
+                Console.WriteLine($"[SyncTable1vs1] Sincronizando carta activa del rival hacia {Context.ConnectionId}: {games[numg].CurrentLeadMove.content}");
                 await Clients.Client(Context.ConnectionId).SendAsync("ResponseCard1vs1", games[numg].CurrentLeadMove);
-
             }
 
 
@@ -5084,20 +5065,10 @@ namespace PericonAPI.Hubs
                 Console.WriteLine($"[RequestCard1vs1 85/RESP] Enviando a rival ({targetOpp}): 85 {sentence.content}");
 
                 if (!string.IsNullOrEmpty(targetOpp))
-
                 {
-
                     await Clients.Client(targetOpp).SendAsync("ResponseCard1vs1", sentence);
-
                 }
-
-                else
-
-                {
-
-                    await Clients.OthersInGroup($"game1vs1_{move.game}").SendAsync("ResponseCard1vs1", sentence);
-
-                }
+                await Clients.OthersInGroup($"game1vs1_{move.game}").SendAsync("ResponseCard1vs1", sentence);
 
                 await Clients.Client(Context.ConnectionId).SendAsync("ReasonRound1vs1", rdef);
 
@@ -8140,6 +8111,12 @@ namespace PericonAPI.Hubs
 
             if (_staticHubContext == null) return;
 
+            if (!_botActingGames.TryAdd(gameId, 1))
+            {
+                Console.WriteLine($"[ExecuteBotMove1vs1] Ya existe una ejecución en curso para el juego {gameId}. Omitiendo duplicada.");
+                return;
+            }
+
             try
 
             {
@@ -8286,6 +8263,10 @@ namespace PericonAPI.Hubs
 
                 Console.WriteLine($"[ExecuteBotMove1vs1 Exception] {ex.Message}");
 
+            }
+            finally
+            {
+                _botActingGames.TryRemove(gameId, out _);
             }
 
         }
@@ -8573,7 +8554,9 @@ namespace PericonAPI.Hubs
 
 
 
+            // Enviar también al grupo game1vs1_{id} para que un microcorte/reconexión nunca oculte la carta del bot (el cliente deduplica por order+game+content)
             await _staticHubContext.Clients.Client(targetGame.IdPOne).SendAsync("ResponseCard1vs1", sentence);
+            await _staticHubContext.Clients.Group($"game1vs1_{targetGame.Id}").SendAsync("ResponseCard1vs1", sentence);
 
             // Liquidar DESPUÉS de enviar la carta del rival para que el cliente nunca pierda sin ver la carta en Tumba
             if (isP1Winner)
