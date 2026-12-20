@@ -436,6 +436,25 @@ namespace PericonAPI.Controllers
             var oldParticipants = await _context.TournamentParticipants.ToListAsync();
             var oldMatches = await _context.TournamentMatches.ToListAsync();
 
+            // Reembolsar monedas de inscripción a los jugadores de torneos no finalizados
+            int refundedUsers = 0;
+            int refundedCoinsTotal = 0;
+            var tourneyById = oldTournaments.ToDictionary(t => t.Id);
+
+            foreach (var p in oldParticipants)
+            {
+                if (tourneyById.TryGetValue(p.TournamentId, out var t) && t.Status != "Finalizado" && t.BuyInCoins > 0)
+                {
+                    var dbUser = await _context.Users.FindAsync(p.UserId);
+                    if (dbUser != null)
+                    {
+                        dbUser.Coins += t.BuyInCoins;
+                        refundedUsers++;
+                        refundedCoinsTotal += t.BuyInCoins;
+                    }
+                }
+            }
+
             _context.TournamentParticipants.RemoveRange(oldParticipants);
             _context.TournamentMatches.RemoveRange(oldMatches);
             _context.Tournaments.RemoveRange(oldTournaments);
@@ -457,7 +476,15 @@ namespace PericonAPI.Controllers
             _context.Tournaments.Add(newTournament);
             await _context.SaveChangesAsync();
 
-            return Ok(new { message = "Torneo piloto reiniciado exitosamente para nuevas pruebas.", tournamentId = newTournament.Id });
+            return Ok(new
+            {
+                message = refundedUsers > 0
+                    ? $"Torneo reiniciado. Se reembolsaron {refundedCoinsTotal} monedas a {refundedUsers} jugador(es)."
+                    : "Torneo piloto reiniciado exitosamente para nuevas pruebas.",
+                tournamentId = newTournament.Id,
+                refundedUsers,
+                refundedCoinsTotal
+            });
         }
     }
 }

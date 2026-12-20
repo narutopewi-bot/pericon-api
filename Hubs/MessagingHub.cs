@@ -11860,6 +11860,59 @@ namespace PericonAPI.Hubs
 
             }
 
+            // Blindaje de mesas de torneo: solo los dos jugadores asignados al cruce pueden entrar
+            if (roomKey.StartsWith("sala-torneo-", StringComparison.OrdinalIgnoreCase) && _scopeFactory != null)
+            {
+                try
+                {
+                    var parts = roomKey.Split('-', StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length >= 4 && int.TryParse(parts[2], out int tId))
+                    {
+                        using var scope = _scopeFactory.CreateScope();
+                        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+
+                        TournamentMatch? match = null;
+                        if (parts[3] == "final")
+                        {
+                            match = await db.TournamentMatches.AsNoTracking()
+                                .FirstOrDefaultAsync(m => m.TournamentId == tId && m.Round == "Final");
+                        }
+                        else if (parts[3].StartsWith("m") && int.TryParse(parts[3].Substring(1), out int mIdx))
+                        {
+                            match = await db.TournamentMatches.AsNoTracking()
+                                .FirstOrDefaultAsync(m => m.TournamentId == tId && m.Round == "Semifinal" && m.MatchIndex == mIdx);
+                        }
+
+                        if (match == null || match.Status != "EnJuego")
+                        {
+                            await Clients.Caller.SendAsync("RoomFull1v1", new { message = "Esta partida de torneo no está activa todavía o ya finalizó." });
+                            return;
+                        }
+
+                        int.TryParse(userId, out int callerUserId);
+                        bool matchesId = callerUserId > 0 && (match.PlayerOneId == callerUserId || match.PlayerTwoId == callerUserId);
+                        bool matchesName = !string.IsNullOrWhiteSpace(playerName) &&
+                            ((!string.IsNullOrWhiteSpace(match.PlayerOneUsername) && match.PlayerOneUsername.Equals(playerName.Trim(), StringComparison.OrdinalIgnoreCase)) ||
+                             (!string.IsNullOrWhiteSpace(match.PlayerTwoUsername) && match.PlayerTwoUsername.Equals(playerName.Trim(), StringComparison.OrdinalIgnoreCase)));
+
+                        if (!matchesId && !matchesName)
+                        {
+                            await Clients.Caller.SendAsync("RoomFull1v1", new { message = "No estás asignado a esta mesa del torneo. Solo los dos jugadores del cruce pueden entrar." });
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        await Clients.Caller.SendAsync("RoomFull1v1", new { message = "Identificador de mesa de torneo inválido." });
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[Tournament Join Auth Error] {ex.Message}");
+                }
+            }
+
 
 
             Room1v1Session session;
