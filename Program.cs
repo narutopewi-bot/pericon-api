@@ -94,6 +94,7 @@ builder.Services.AddHttpClient();
 builder.Services.AddScoped<INotificationService, NotificationService>();
 builder.Services.AddSingleton<ITesoroPagosService, TesoroPagosService>();
 builder.Services.AddSingleton<IFcmPushService, FcmPushService>();
+builder.Services.AddHostedService<TournamentScheduler>();
 
 var app = builder.Build();
 
@@ -526,6 +527,62 @@ using (var scope = app.Services.CreateScope())
         {
             Console.WriteLine($"[Startup] Error inicializando EmailVerificationCodes: {ex.Message}");
         }
+    }
+
+    // Migración automática: Horario fijo 8:00 PM VET y gracia 3 min en Torneos
+    try
+    {
+        if (db.Database.IsSqlite())
+        {
+            try { db.Database.ExecuteSqlRaw("ALTER TABLE Tournaments ADD COLUMN ScheduledStartAtUtc TEXT NULL;"); } catch { }
+            try { db.Database.ExecuteSqlRaw("ALTER TABLE Tournaments ADD COLUMN ReminderSent INTEGER NOT NULL DEFAULT 0;"); } catch { }
+            try { db.Database.ExecuteSqlRaw("ALTER TABLE TournamentMatches ADD COLUMN MatchOpenedAtUtc TEXT NULL;"); } catch { }
+        }
+        else
+        {
+            try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Tournaments"" ADD COLUMN IF NOT EXISTS ""ScheduledStartAtUtc"" TIMESTAMP WITH TIME ZONE NULL;"); } catch { }
+            try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Tournaments"" ADD COLUMN IF NOT EXISTS ""ReminderSent"" BOOLEAN NOT NULL DEFAULT FALSE;"); } catch { }
+            try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""TournamentMatches"" ADD COLUMN IF NOT EXISTS ""MatchOpenedAtUtc"" TIMESTAMP WITH TIME ZONE NULL;"); } catch { }
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[Startup] Error migrando columnas de Torneos: {ex.Message}");
+    }
+
+    // Migración automática: Snapshots de partidas activas (reconexión tras deploy/reinicio)
+    try
+    {
+        if (db.Database.IsSqlite())
+        {
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS ActiveMatchSnapshots (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    MatchKey TEXT NOT NULL,
+                    MatchType TEXT NOT NULL DEFAULT '1v1',
+                    PayloadJson TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL
+                );
+            ");
+            db.Database.ExecuteSqlRaw(@"CREATE UNIQUE INDEX IF NOT EXISTS IX_ActiveMatchSnapshots_MatchKey ON ActiveMatchSnapshots(MatchKey);");
+        }
+        else
+        {
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS ""ActiveMatchSnapshots"" (
+                    ""Id"" SERIAL PRIMARY KEY,
+                    ""MatchKey"" VARCHAR(128) NOT NULL,
+                    ""MatchType"" VARCHAR(20) NOT NULL DEFAULT '1v1',
+                    ""PayloadJson"" TEXT NOT NULL,
+                    ""UpdatedAt"" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+            ");
+            db.Database.ExecuteSqlRaw(@"CREATE UNIQUE INDEX IF NOT EXISTS ""IX_ActiveMatchSnapshots_MatchKey"" ON ""ActiveMatchSnapshots""(""MatchKey"");");
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[Startup] Error inicializando ActiveMatchSnapshots: {ex.Message}");
     }
 
     // Migración automática: Tokens Push FCM (pantalla bloqueada en APK/Android)
@@ -1290,4 +1347,29 @@ if (app.Environment.IsDevelopment())
 // app.UseHttpsRedirection();
 app.UseAuthorization();
 app.MapControllers();
+// Restaurar partidas activas desde PostgreSQL al arrancar y guardar al detenerse
+try
+{
+    MessagingHub.RestoreActiveMatchesFromDbAsync().GetAwaiter().GetResult();
+}
+catch (Exception ex)
+{
+    Console.WriteLine($"[Startup] Error restaurando partidas activas: {ex.Message}");
+}
+
+app.Lifetime.ApplicationStopping.Register(() =>
+{
+    Console.WriteLine("[Lifecycle] Apagado detectado: avisando jugadores y guardando partidas activas en PostgreSQL...");
+    try
+    {
+        var notifyTask = MessagingHub.BroadcastServerRestartingAsync();
+        var saveTask = MessagingHub.SaveActiveMatchesSnapshotAsync(isShutdown: true);
+        Task.WhenAll(notifyTask, saveTask).Wait(TimeSpan.FromSeconds(5));
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[Lifecycle Error] {ex.Message}");
+    }
+});
+
 app.Run();

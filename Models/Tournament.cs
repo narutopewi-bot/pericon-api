@@ -42,6 +42,10 @@ namespace PericonAPI.Models
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
+        public DateTime? ScheduledStartAtUtc { get; set; }
+
+        public bool ReminderSent { get; set; } = false;
+
         public DateTime? StartedAt { get; set; }
 
         public DateTime? FinishedAt { get; set; }
@@ -108,6 +112,8 @@ namespace PericonAPI.Models
         public string Status { get; set; } = "Pendiente"; // Pendiente, EnJuego, Finalizada
 
         public int? GameId { get; set; }
+
+        public DateTime? MatchOpenedAtUtc { get; set; }
 
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     }

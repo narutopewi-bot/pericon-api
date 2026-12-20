@@ -2,8 +2,11 @@ using System;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using PericonAPI.Classes;
 using PericonAPI.Data;
+using PericonAPI.Hubs;
 using PericonAPI.Models;
 
 namespace PericonAPI.Controllers
@@ -13,10 +16,17 @@ namespace PericonAPI.Controllers
     public class TournamentController : ControllerBase
     {
         private readonly AppDbContext _context;
+        private readonly IFcmPushService _fcmPush;
+        private readonly IHubContext<MessagingHub> _hubContext;
 
-        public TournamentController(AppDbContext context)
+        public TournamentController(
+            AppDbContext context,
+            IFcmPushService fcmPush,
+            IHubContext<MessagingHub> hubContext)
         {
             _context = context;
+            _fcmPush = fcmPush;
+            _hubContext = hubContext;
         }
 
         public class JoinTournamentDto
@@ -35,42 +45,72 @@ namespace PericonAPI.Controllers
             public int MaxParticipants { get; set; } = 4;
         }
 
-        [HttpGet("active")]
-        public async Task<IActionResult> GetActiveTournament()
+        private async Task<Tournament> EnsureOpenTournamentRoomAsync(Tournament? template = null)
         {
-            var tournament = await _context.Tournaments
+            var openRoom = await _context.Tournaments
+                .Where(t => t.Status == "Inscripciones" && t.CurrentParticipants < t.MaxParticipants)
                 .OrderByDescending(t => t.Id)
                 .FirstOrDefaultAsync();
 
-            if (tournament == null)
+            if (openRoom != null) return openRoom;
+
+            int todayRoomsCount = await _context.Tournaments
+                .CountAsync(t => t.Status != "Cancelado");
+            int nextNumber = todayRoomsCount + 1;
+
+            int buyIn = template?.BuyInCoins > 0 ? template.BuyInCoins : 50;
+            var newRoom = new Tournament
             {
-                tournament = new Tournament
-                {
-                    Name = "Torneo Piloto Casona (Privado)",
-                    IsPrivate = true,
-                    Password = "PERICON2026",
-                    BuyInCoins = 50,
-                    MaxParticipants = 4,
-                    CurrentParticipants = 0,
-                    Status = "Inscripciones",
-                    TotalPot = 200,
-                    HouseCommission = 20,
-                    CreatedAt = DateTime.UtcNow
-                };
-                _context.Tournaments.Add(tournament);
+                Name = $"Torneo Diario Casona #{nextNumber} (8:00 PM)",
+                IsPrivate = template?.IsPrivate ?? true,
+                Password = !string.IsNullOrWhiteSpace(template?.Password) ? template!.Password : "PERICON2026",
+                BuyInCoins = buyIn,
+                MaxParticipants = 4,
+                CurrentParticipants = 0,
+                Status = "Inscripciones",
+                TotalPot = 4 * buyIn,
+                HouseCommission = (int)Math.Round(4 * buyIn * 0.10),
+                ScheduledStartAtUtc = template?.ScheduledStartAtUtc ?? TournamentScheduler.GetNext8PmVzlaUtc(),
+                ReminderSent = false,
+                CreatedAt = DateTime.UtcNow
+            };
+            _context.Tournaments.Add(newRoom);
+            await _context.SaveChangesAsync();
+            return newRoom;
+        }
+
+        [HttpGet("active")]
+        public async Task<IActionResult> GetActiveTournament([FromQuery] int? tournamentId = null)
+        {
+            var existingTournaments = await _context.Tournaments
+                .Where(t => t.Status != "Cancelado")
+                .OrderBy(t => t.Id)
+                .ToListAsync();
+
+            // Garantizar que siempre haya una sala abierta con cupos disponibles para las 8:00 PM VET
+            var openRoom = existingTournaments
+                .LastOrDefault(t => t.Status == "Inscripciones" && t.CurrentParticipants < t.MaxParticipants);
+
+            if (openRoom == null)
+            {
+                var template = existingTournaments.LastOrDefault();
+                openRoom = await EnsureOpenTournamentRoomAsync(template);
+                existingTournaments.Add(openRoom);
+            }
+
+            foreach (var tr in existingTournaments.Where(x => x.Status == "Inscripciones" && !x.ScheduledStartAtUtc.HasValue))
+            {
+                tr.ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc();
                 await _context.SaveChangesAsync();
             }
-            else if (tournament.Status == "Inscripciones" && tournament.MaxParticipants == 8)
+
+            Tournament? tournament = null;
+            if (tournamentId.HasValue && tournamentId.Value > 0)
             {
-                var pCount = await _context.TournamentParticipants.CountAsync(p => p.TournamentId == tournament.Id);
-                if (pCount == 0)
-                {
-                    tournament.MaxParticipants = 4;
-                    tournament.TotalPot = 4 * tournament.BuyInCoins;
-                    tournament.HouseCommission = (int)Math.Round(tournament.TotalPot * 0.10);
-                    await _context.SaveChangesAsync();
-                }
+                tournament = existingTournaments.FirstOrDefault(t => t.Id == tournamentId.Value);
             }
+            tournament ??= existingTournaments.LastOrDefault(t => t.Status == "Semifinal" || t.Status == "Final")
+                ?? openRoom;
 
             var participants = await _context.TournamentParticipants
                 .Where(p => p.TournamentId == tournament.Id)
@@ -83,8 +123,23 @@ namespace PericonAPI.Controllers
                 .ThenBy(m => m.MatchIndex)
                 .ToListAsync();
 
+            var activeList = existingTournaments
+                .Where(t => t.Status != "Finalizado" || t.Id == tournament.Id)
+                .OrderBy(t => t.Id)
+                .ToList();
+
             return Ok(new
             {
+                tournaments = activeList.Select(tr => new
+                {
+                    id = tr.Id,
+                    name = tr.Name,
+                    status = tr.Status,
+                    currentParticipants = tr.CurrentParticipants,
+                    maxParticipants = tr.MaxParticipants,
+                    isFull = tr.CurrentParticipants >= tr.MaxParticipants,
+                    scheduledStartVzla = TournamentScheduler.FormatScheduledVzla(tr.ScheduledStartAtUtc)
+                }),
                 tournament = new
                 {
                     id = tournament.Id,
@@ -98,6 +153,9 @@ namespace PericonAPI.Controllers
                     houseCommission = tournament.HouseCommission,
                     winnerUsername = tournament.WinnerUsername,
                     runnerUpUsername = tournament.RunnerUpUsername,
+                    scheduledStartAtUtc = tournament.ScheduledStartAtUtc,
+                    scheduledStartVzla = TournamentScheduler.FormatScheduledVzla(tournament.ScheduledStartAtUtc),
+                    graceMinutes = TournamentScheduler.GraceMinutes,
                     startedAt = tournament.StartedAt,
                     finishedAt = tournament.FinishedAt
                 },
@@ -201,111 +259,33 @@ namespace PericonAPI.Controllers
             tournament.CurrentParticipants = currentCount + 1;
             tournament.TotalPot = tournament.CurrentParticipants * tournament.BuyInCoins;
             tournament.HouseCommission = (int)Math.Round(tournament.TotalPot * 0.10);
-
-            // Si se completa el cupo de jugadores, inicializar el bracket
-            if (tournament.CurrentParticipants == tournament.MaxParticipants)
+            if (!tournament.ScheduledStartAtUtc.HasValue)
             {
-                var allParticipants = await _context.TournamentParticipants
-                    .Where(p => p.TournamentId == tournament.Id)
-                    .OrderBy(p => p.SlotIndex)
-                    .ToListAsync();
-                allParticipants.Add(participant);
-
-                tournament.StartedAt = DateTime.UtcNow;
-
-                if (tournament.MaxParticipants == 4)
-                {
-                    // Torneo de 4 Jugadores: Inicia directamente en Semifinales
-                    tournament.Status = "Semifinal";
-
-                    // Semifinales (2 partidas para 4 jugadores)
-                    for (int i = 0; i < 2; i++)
-                    {
-                        var p1 = allParticipants[i * 2];
-                        var p2 = allParticipants[i * 2 + 1];
-
-                        _context.TournamentMatches.Add(new TournamentMatch
-                        {
-                            TournamentId = tournament.Id,
-                            Round = "Semifinal",
-                            MatchIndex = i,
-                            PlayerOneId = p1.UserId,
-                            PlayerOneUsername = p1.Username,
-                            PlayerTwoId = p2.UserId,
-                            PlayerTwoUsername = p2.Username,
-                            Status = "EnJuego",
-                            UpdatedAt = DateTime.UtcNow
-                        });
-                    }
-
-                    // Gran Final (1 partida vacía esperando ganadores de Semifinales)
-                    _context.TournamentMatches.Add(new TournamentMatch
-                    {
-                        TournamentId = tournament.Id,
-                        Round = "Final",
-                        MatchIndex = 0,
-                        Status = "Pendiente",
-                        UpdatedAt = DateTime.UtcNow
-                    });
-                }
-                else
-                {
-                    // Torneo de 8 Jugadores: Inicia en Cuartos de Final
-                    tournament.Status = "Cuartos";
-
-                    // Cuartos de Final (4 partidas)
-                    for (int i = 0; i < 4; i++)
-                    {
-                        var p1 = allParticipants[i * 2];
-                        var p2 = allParticipants[i * 2 + 1];
-
-                        _context.TournamentMatches.Add(new TournamentMatch
-                        {
-                            TournamentId = tournament.Id,
-                            Round = "Cuartos",
-                            MatchIndex = i,
-                            PlayerOneId = p1.UserId,
-                            PlayerOneUsername = p1.Username,
-                            PlayerTwoId = p2.UserId,
-                            PlayerTwoUsername = p2.Username,
-                            Status = "EnJuego",
-                            UpdatedAt = DateTime.UtcNow
-                        });
-                    }
-
-                    // Semifinales (2 partidas vacías esperando ganadores)
-                    for (int i = 0; i < 2; i++)
-                    {
-                        _context.TournamentMatches.Add(new TournamentMatch
-                        {
-                            TournamentId = tournament.Id,
-                            Round = "Semifinal",
-                            MatchIndex = i,
-                            Status = "Pendiente",
-                            UpdatedAt = DateTime.UtcNow
-                        });
-                    }
-
-                    // Gran Final (1 partida vacía)
-                    _context.TournamentMatches.Add(new TournamentMatch
-                    {
-                        TournamentId = tournament.Id,
-                        Round = "Final",
-                        MatchIndex = 0,
-                        Status = "Pendiente",
-                        UpdatedAt = DateTime.UtcNow
-                    });
-                }
+                tournament.ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc();
             }
 
             await _context.SaveChangesAsync();
 
+            int? newOpenTournamentId = null;
+            if (tournament.CurrentParticipants >= tournament.MaxParticipants)
+            {
+                var nextRoom = await EnsureOpenTournamentRoomAsync(tournament);
+                newOpenTournamentId = nextRoom.Id;
+            }
+
+            string schedLabel = TournamentScheduler.FormatScheduledVzla(tournament.ScheduledStartAtUtc);
+            string joinMsg = tournament.CurrentParticipants >= tournament.MaxParticipants
+                ? $"¡Inscripción exitosa! Cupo completo ({tournament.CurrentParticipants}/{tournament.MaxParticipants}). Inicia {schedLabel} (3 min de gracia). Se habilitó otra sala abierta para nuevos jugadores."
+                : $"¡Inscripción exitosa! Te avisaremos 15 min antes. Inicio fijo: {schedLabel}.";
+
             return Ok(new
             {
-                message = "¡Inscripción exitosa al torneo!",
+                message = joinMsg,
                 slotIndex = participant.SlotIndex,
                 currentParticipants = tournament.CurrentParticipants,
                 status = tournament.Status,
+                scheduledStartVzla = schedLabel,
+                newOpenTournamentId,
                 userCoins = user.Coins
             });
         }
@@ -342,33 +322,119 @@ namespace PericonAPI.Controllers
                 });
             }
 
-            var participants = await _context.TournamentParticipants
+            var (ok, msg, newStatus) = await TournamentScheduler.StartWithExactRulesAsync(
+                _context,
+                tournament,
+                _fcmPush,
+                _hubContext,
+                createNextDayOnCancel: false,
+                DateTime.UtcNow
+            );
+
+            if (!ok)
+            {
+                return BadRequest(new { message = msg, status = newStatus });
+            }
+
+            return Ok(new
+            {
+                message = msg,
+                status = newStatus,
+                tournamentId = tournament.Id
+            });
+        }
+
+        [HttpPost("fill-bots")]
+        public async Task<IActionResult> FillTournamentWithBots([FromBody] StartTournamentDto? dto)
+        {
+            if (!PericonAPI.Classes.AdminSecurity.IsAuthorizedAdmin(Request))
+            {
+                return Unauthorized(new { message = "Solo el administrador autorizado puede agregar bots de prueba." });
+            }
+
+            Tournament? tournament = null;
+            if (dto != null && dto.TournamentId > 0)
+            {
+                tournament = await _context.Tournaments.FindAsync(dto.TournamentId);
+            }
+            tournament ??= await _context.Tournaments.OrderByDescending(t => t.Id).FirstOrDefaultAsync();
+
+            if (tournament == null)
+            {
+                return NotFound(new { message = "No se encontró ningún torneo activo." });
+            }
+
+            if (tournament.Status != "Inscripciones")
+            {
+                return BadRequest(new { message = $"No se pueden agregar bots porque el torneo ya está en fase: {tournament.Status}." });
+            }
+
+            var existing = await _context.TournamentParticipants
                 .Where(p => p.TournamentId == tournament.Id)
                 .OrderBy(p => p.SlotIndex)
                 .ToListAsync();
 
-            if (participants.Count < 2)
+            int needed = tournament.MaxParticipants - existing.Count;
+            if (needed <= 0)
             {
-                return BadRequest(new { message = $"Se requieren al menos 2 jugadores para iniciar. Actualmente hay {participants.Count} inscritos." });
+                return BadRequest(new { message = "El torneo ya está completo." });
             }
 
-            tournament.StartedAt = DateTime.UtcNow;
+            // En modo prueba dejamos 1 cupo si todavía no hay ningún humano para que el Admin pueda inscribirse,
+            // o rellenamos exactamente hasta 3 bots máximo si hay 0 inscritos.
+            int humanCount = existing.Count;
+            int maxBotsToAdd = (humanCount == 0 && needed >= 4) ? 3 : needed;
 
-            // Limpiar partidas pendientes previas si existieran
-            var existingMatches = await _context.TournamentMatches.Where(m => m.TournamentId == tournament.Id).ToListAsync();
-            _context.TournamentMatches.RemoveRange(existingMatches);
+            var existingUserIds = existing.Select(p => p.UserId).ToHashSet();
+            var availableBots = await _context.Users
+                .Where(u => u.IsVirtualBot && u.IsActive && !existingUserIds.Contains(u.Id))
+                .OrderBy(u => u.Id)
+                .Take(maxBotsToAdd)
+                .ToListAsync();
 
-            if (participants.Count >= 4)
+            if (availableBots.Count == 0)
             {
-                tournament.Status = "Semifinal";
-                tournament.MaxParticipants = 4;
+                return BadRequest(new { message = "No hay bots virtuales activos disponibles en la base de datos." });
+            }
 
-                // Semifinales (2 partidas para 4 jugadores)
-                for (int i = 0; i < 2; i++)
+            int nextSlot = existing.Count;
+            foreach (var bot in availableBots)
+            {
+                _context.TournamentParticipants.Add(new TournamentParticipant
                 {
-                    var p1 = participants[i * 2];
-                    var p2 = participants[i * 2 + 1];
+                    TournamentId = tournament.Id,
+                    UserId = bot.Id,
+                    Username = bot.Username,
+                    AvatarUrl = bot.AvatarUrl ?? "/avatar.png",
+                    SlotIndex = nextSlot++,
+                    JoinedAt = DateTime.UtcNow
+                });
+            }
 
+            tournament.CurrentParticipants = nextSlot;
+            tournament.TotalPot = tournament.CurrentParticipants * tournament.BuyInCoins;
+            tournament.HouseCommission = (int)Math.Round(tournament.TotalPot * 0.10);
+
+            await _context.SaveChangesAsync();
+
+            // Si ya se completó el cupo (ej: 1 humano + 3 bots), arrancar llaves automáticamente
+            if (tournament.CurrentParticipants >= tournament.MaxParticipants)
+            {
+                var allParticipants = await _context.TournamentParticipants
+                    .Where(p => p.TournamentId == tournament.Id)
+                    .OrderBy(p => p.SlotIndex)
+                    .ToListAsync();
+
+                var oldMatches = await _context.TournamentMatches.Where(m => m.TournamentId == tournament.Id).ToListAsync();
+                _context.TournamentMatches.RemoveRange(oldMatches);
+
+                tournament.Status = "Semifinal";
+                tournament.StartedAt = DateTime.UtcNow;
+
+                for (int i = 0; i < 2 && (i * 2 + 1) < allParticipants.Count; i++)
+                {
+                    var p1 = allParticipants[i * 2];
+                    var p2 = allParticipants[i * 2 + 1];
                     _context.TournamentMatches.Add(new TournamentMatch
                     {
                         TournamentId = tournament.Id,
@@ -379,11 +445,11 @@ namespace PericonAPI.Controllers
                         PlayerTwoId = p2.UserId,
                         PlayerTwoUsername = p2.Username,
                         Status = "EnJuego",
+                        MatchOpenedAtUtc = DateTime.UtcNow,
                         UpdatedAt = DateTime.UtcNow
                     });
                 }
 
-                // Gran Final
                 _context.TournamentMatches.Add(new TournamentMatch
                 {
                     TournamentId = tournament.Id,
@@ -392,36 +458,100 @@ namespace PericonAPI.Controllers
                     Status = "Pendiente",
                     UpdatedAt = DateTime.UtcNow
                 });
-            }
-            else
-            {
-                // 2 Jugadores: Cruce directo a la Gran Final
-                tournament.Status = "Final";
-                tournament.MaxParticipants = 2;
 
-                _context.TournamentMatches.Add(new TournamentMatch
+                await _context.SaveChangesAsync();
+                await AutoResolveBotVsBotMatchesAsync(tournament.Id);
+                await EnsureOpenTournamentRoomAsync(tournament);
+
+                return Ok(new
                 {
-                    TournamentId = tournament.Id,
-                    Round = "Final",
-                    MatchIndex = 0,
-                    PlayerOneId = participants[0].UserId,
-                    PlayerOneUsername = participants[0].Username,
-                    PlayerTwoId = participants[1].UserId,
-                    PlayerTwoUsername = participants[1].Username,
-                    Status = "EnJuego",
-                    UpdatedAt = DateTime.UtcNow
+                    message = $"Se agregaron {availableBots.Count} bot(s) y el torneo arrancó. ¡Ya puedes entrar a tu mesa!",
+                    addedBots = availableBots.Select(b => b.Username).ToList(),
+                    status = tournament.Status,
+                    currentParticipants = tournament.CurrentParticipants
                 });
             }
 
-            await _context.SaveChangesAsync();
-
             return Ok(new
             {
-                message = "¡Torneo iniciado exitosamente! Las mesas están listas para jugar.",
+                message = $"Se agregaron {availableBots.Count} bot(s) de prueba ({string.Join(", ", availableBots.Select(b => b.Username))}). Ahora inscríbete con la clave del torneo para jugar.",
+                addedBots = availableBots.Select(b => b.Username).ToList(),
                 status = tournament.Status,
-                tournamentId = tournament.Id,
-                participantsCount = participants.Count
+                currentParticipants = tournament.CurrentParticipants
             });
+        }
+
+        private async Task AutoResolveBotVsBotMatchesAsync(int tournamentId)
+        {
+            var botIds = await _context.Users
+                .Where(u => u.IsVirtualBot)
+                .Select(u => u.Id)
+                .ToListAsync();
+            var botSet = botIds.ToHashSet();
+
+            var matches = await _context.TournamentMatches
+                .Where(m => m.TournamentId == tournamentId && m.Round == "Semifinal" && m.Status == "EnJuego")
+                .ToListAsync();
+
+            var finalMatch = await _context.TournamentMatches
+                .FirstOrDefaultAsync(m => m.TournamentId == tournamentId && m.Round == "Final");
+
+            var tournament = await _context.Tournaments.FindAsync(tournamentId);
+            bool changed = false;
+            var rng = new Random();
+
+            foreach (var m in matches)
+            {
+                if (m.PlayerOneId.HasValue && m.PlayerTwoId.HasValue &&
+                    botSet.Contains(m.PlayerOneId.Value) && botSet.Contains(m.PlayerTwoId.Value))
+                {
+                    bool p1Wins = rng.Next(2) == 0;
+                    int winId = p1Wins ? m.PlayerOneId.Value : m.PlayerTwoId.Value;
+                    string winName = p1Wins ? (m.PlayerOneUsername ?? "Bot") : (m.PlayerTwoUsername ?? "Bot");
+                    int loseId = p1Wins ? m.PlayerTwoId.Value : m.PlayerOneId.Value;
+
+                    m.WinnerId = winId;
+                    m.WinnerUsername = winName;
+                    m.Status = "Finalizado";
+                    m.UpdatedAt = DateTime.UtcNow;
+
+                    var loserPart = await _context.TournamentParticipants
+                        .FirstOrDefaultAsync(p => p.TournamentId == tournamentId && p.UserId == loseId);
+                    if (loserPart != null)
+                    {
+                        loserPart.IsEliminated = true;
+                        loserPart.EliminatedInRound = "Semifinal";
+                    }
+
+                    if (finalMatch != null)
+                    {
+                        if (m.MatchIndex == 0)
+                        {
+                            finalMatch.PlayerOneId = winId;
+                            finalMatch.PlayerOneUsername = winName;
+                        }
+                        else
+                        {
+                            finalMatch.PlayerTwoId = winId;
+                            finalMatch.PlayerTwoUsername = winName;
+                        }
+
+                        if (finalMatch.PlayerOneId.HasValue && finalMatch.PlayerTwoId.HasValue && tournament != null)
+                        {
+                            finalMatch.Status = "EnJuego";
+                            finalMatch.UpdatedAt = DateTime.UtcNow;
+                            tournament.Status = "Final";
+                        }
+                    }
+
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                await _context.SaveChangesAsync();
+            }
         }
 
         [HttpPost("reset-pilot")]
@@ -435,6 +565,25 @@ namespace PericonAPI.Controllers
             var oldTournaments = await _context.Tournaments.ToListAsync();
             var oldParticipants = await _context.TournamentParticipants.ToListAsync();
             var oldMatches = await _context.TournamentMatches.ToListAsync();
+
+            // Reembolsar monedas de inscripción a los jugadores de torneos no finalizados
+            int refundedUsers = 0;
+            int refundedCoinsTotal = 0;
+            var tourneyById = oldTournaments.ToDictionary(t => t.Id);
+
+            foreach (var p in oldParticipants)
+            {
+                if (tourneyById.TryGetValue(p.TournamentId, out var t) && t.Status != "Finalizado" && t.BuyInCoins > 0)
+                {
+                    var dbUser = await _context.Users.FindAsync(p.UserId);
+                    if (dbUser != null && !dbUser.IsVirtualBot)
+                    {
+                        dbUser.Coins += t.BuyInCoins;
+                        refundedUsers++;
+                        refundedCoinsTotal += t.BuyInCoins;
+                    }
+                }
+            }
 
             _context.TournamentParticipants.RemoveRange(oldParticipants);
             _context.TournamentMatches.RemoveRange(oldMatches);
@@ -451,13 +600,23 @@ namespace PericonAPI.Controllers
                 Status = "Inscripciones",
                 TotalPot = 200,
                 HouseCommission = 20,
-                CreatedAt = DateTime.UtcNow
+                CreatedAt = DateTime.UtcNow,
+                ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc(),
+                ReminderSent = false
             };
 
             _context.Tournaments.Add(newTournament);
             await _context.SaveChangesAsync();
 
-            return Ok(new { message = "Torneo piloto reiniciado exitosamente para nuevas pruebas.", tournamentId = newTournament.Id });
+            return Ok(new
+            {
+                message = refundedUsers > 0
+                    ? $"Torneo reiniciado. Se reembolsaron {refundedCoinsTotal} monedas a {refundedUsers} jugador(es)."
+                    : "Torneo piloto reiniciado exitosamente para nuevas pruebas.",
+                tournamentId = newTournament.Id,
+                refundedUsers,
+                refundedCoinsTotal
+            });
         }
     }
 }

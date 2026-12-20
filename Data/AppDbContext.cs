@@ -30,6 +30,7 @@ namespace PericonAPI.Data
         public DbSet<AffiliatePartner> AffiliatePartners { get; set; }
         public DbSet<AffiliatePayout> AffiliatePayouts { get; set; }
         public DbSet<DevicePushToken> DevicePushTokens { get; set; }
+        public DbSet<ActiveMatchSnapshot> ActiveMatchSnapshots { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -49,6 +50,11 @@ namespace PericonAPI.Data
             modelBuilder.Entity<DevicePushToken>(entity =>
             {
                 entity.HasIndex(d => d.FcmToken).IsUnique();
+            });
+
+            modelBuilder.Entity<ActiveMatchSnapshot>(entity =>
+            {
+                entity.HasIndex(s => s.MatchKey).IsUnique();
             });
         }
     }

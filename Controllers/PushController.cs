@@ -138,6 +138,15 @@ namespace PericonAPI.Controllers
         [HttpPost("test")]
         public async Task<IActionResult> TestPush([FromBody] TestPushDto? dto)
         {
+            if (!AdminSecurity.IsAuthorizedAdmin(Request))
+            {
+                return StatusCode(403, new
+                {
+                    success = false,
+                    message = "Acceso denegado. Solo el administrador autorizado puede enviar notificaciones de prueba."
+                });
+            }
+
             var title = string.IsNullOrWhiteSpace(dto?.Title) ? "🔔 Prueba El Pericón" : dto!.Title!.Trim();
             var body = string.IsNullOrWhiteSpace(dto?.Body)
                 ? "¡Tus notificaciones en pantalla bloqueada están funcionando al 100%!"

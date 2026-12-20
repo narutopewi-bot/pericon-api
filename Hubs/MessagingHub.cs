@@ -160,7 +160,7 @@ namespace PericonAPI.Hubs
 
 
 
-    public class MessagingHub : Hub
+    public partial class MessagingHub : Hub
 
     {
 
@@ -243,6 +243,8 @@ namespace PericonAPI.Hubs
                     Console.WriteLine("[BotNameRotator] Centinela de rotación diaria (cada 24h) iniciado (revisión cada 5 min).");
 
                 }
+
+                StartSnapshotTimer();
 
             }
 
@@ -2932,6 +2934,16 @@ namespace PericonAPI.Hubs
 
             if (g.IsBotMatch)
             {
+                // En partidas de torneo: siempre 50/50 puro, sin defensa de la casa ni rachas forzadas
+                if (!string.IsNullOrEmpty(g.RoomName) && g.RoomName.StartsWith("sala-torneo-", StringComparison.OrdinalIgnoreCase))
+                {
+                    g.BotDifficulty = "facil";
+                    g.UserBalanceMode = UserBotBalanceMode.Normal;
+                    g.IsTargetedForStabilization = false;
+                    g.MustFavorUserToBreakStreak = false;
+                    g.MustFavorBotToBreakStreak = false;
+                }
+                else
                 try
                 {
                     using var scope = _scopeFactory.CreateScope();
@@ -9173,6 +9185,12 @@ namespace PericonAPI.Hubs
 
                 var now = DateTime.UtcNow;
 
+                // Ventana de gracia tras restaurar partidas desde PostgreSQL (evita cancelar mesas mientras los clientes reconectan)
+                if (_lastSnapshotRestoreUtc != DateTime.MinValue && (now - _lastSnapshotRestoreUtc).TotalSeconds < 45)
+                {
+                    return;
+                }
+
 
 
                 foreach (var g in activeGames)
@@ -11850,6 +11868,150 @@ namespace PericonAPI.Hubs
 
                 playerName = $"Jugador-{callerId.Substring(0, Math.Min(4, callerId.Length))}";
 
+            }
+
+            // Blindaje de mesas de torneo: solo los dos jugadores asignados al cruce pueden entrar
+            if (roomKey.StartsWith("sala-torneo-", StringComparison.OrdinalIgnoreCase) && _scopeFactory != null)
+            {
+                try
+                {
+                    var parts = roomKey.Split('-', StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length >= 4 && int.TryParse(parts[2], out int tId))
+                    {
+                        using var scope = _scopeFactory.CreateScope();
+                        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+
+                        TournamentMatch? match = null;
+                        if (parts[3] == "final")
+                        {
+                            match = await db.TournamentMatches.AsNoTracking()
+                                .FirstOrDefaultAsync(m => m.TournamentId == tId && m.Round == "Final");
+                        }
+                        else if (parts[3].StartsWith("m") && int.TryParse(parts[3].Substring(1), out int mIdx))
+                        {
+                            match = await db.TournamentMatches.AsNoTracking()
+                                .FirstOrDefaultAsync(m => m.TournamentId == tId && m.Round == "Semifinal" && m.MatchIndex == mIdx);
+                        }
+
+                        if (match == null || match.Status != "EnJuego")
+                        {
+                            await Clients.Caller.SendAsync("RoomFull1v1", new { message = "Esta partida de torneo no está activa todavía o ya finalizó." });
+                            return;
+                        }
+
+                        int.TryParse(userId, out int callerUserId);
+                        bool matchesId = callerUserId > 0 && (match.PlayerOneId == callerUserId || match.PlayerTwoId == callerUserId);
+                        bool matchesName = !string.IsNullOrWhiteSpace(playerName) &&
+                            ((!string.IsNullOrWhiteSpace(match.PlayerOneUsername) && match.PlayerOneUsername.Equals(playerName.Trim(), StringComparison.OrdinalIgnoreCase)) ||
+                             (!string.IsNullOrWhiteSpace(match.PlayerTwoUsername) && match.PlayerTwoUsername.Equals(playerName.Trim(), StringComparison.OrdinalIgnoreCase)));
+
+                        if (!matchesId && !matchesName)
+                        {
+                            await Clients.Caller.SendAsync("RoomFull1v1", new { message = "No estás asignado a esta mesa del torneo. Solo los dos jugadores del cruce pueden entrar." });
+                            return;
+                        }
+
+                        // Modo prueba de torneos con bots: si el rival asignado es un bot virtual, iniciar partida real 1vs1 contra ese bot inmediatamente
+                        int? opponentDbId = (match.PlayerOneId == callerUserId || (!string.IsNullOrWhiteSpace(match.PlayerOneUsername) && match.PlayerOneUsername.Equals(playerName.Trim(), StringComparison.OrdinalIgnoreCase)))
+                            ? match.PlayerTwoId
+                            : match.PlayerOneId;
+
+                        if (opponentDbId.HasValue && opponentDbId.Value > 0)
+                        {
+                            var opponentUser = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == opponentDbId.Value);
+                            if (opponentUser != null && opponentUser.IsVirtualBot)
+                            {
+                                string botConnId = $"BOT_{opponentUser.Id}";
+                                GamePlayOneVsOne? existingBotGame = null;
+                                lock (games)
+                                {
+                                    existingBotGame = games.FirstOrDefault(g =>
+                                        g != null && g.IsActive && !g.IsFinished && !g.HasPaidOut &&
+                                        g.IsBotMatch && string.Equals(g.RoomName, roomKey, StringComparison.OrdinalIgnoreCase));
+                                    if (existingBotGame != null)
+                                    {
+                                        existingBotGame.IdPOne = callerId;
+                                        existingBotGame.P1DisconnectedAt = null;
+                                    }
+                                }
+
+                                GamePlayOneVsOne botGame;
+                                if (existingBotGame != null)
+                                {
+                                    botGame = existingBotGame;
+                                }
+                                else
+                                {
+                                    botGame = new GamePlayOneVsOne(callerId, botConnId)
+                                    {
+                                        Coins = 0, // Entrada ya descontada al inscribirse en el torneo
+                                        IsBotMatch = true,
+                                        BotId = opponentUser.Id,
+                                        BotDifficulty = "facil", // Torneo: siempre 50/50 puro, sin ventaja de la casa
+                                        UserBalanceMode = UserBotBalanceMode.Normal,
+                                        IsTargetedForStabilization = false,
+                                        MustFavorBotToBreakStreak = false,
+                                        MustFavorUserToBreakStreak = false,
+                                        NamePOne = playerName,
+                                        NamePTwo = opponentUser.Username,
+                                        UserIdPOne = callerUserId > 0 ? callerUserId.ToString() : userId,
+                                        UserIdPTwo = opponentUser.Id.ToString(),
+                                        RoomName = roomKey,
+                                        IsFriendlyRoom = false,
+                                        IsActive = true
+                                    };
+
+                                    Random botRng = new Random();
+                                    int botStartP = botRng.Next(2) == 0 ? 1 : 2;
+                                    botGame.HandStarter = botStartP;
+                                    botGame.PlayerTurn = (botStartP == 1);
+                                    botGame.HandCount = 1;
+                                    botGame.Deck.RandomCards();
+
+                                    lock (games)
+                                    {
+                                        botGame.Id = botGame.GenerateSeed(games);
+                                        botGame.ShuffleCards_1vs1();
+                                        games.Add(botGame);
+                                    }
+                                }
+
+                                lock (rooms1v1Lock)
+                                {
+                                    rooms1v1[roomKey] = new Room1v1Session
+                                    {
+                                        RoomName = roomKey,
+                                        Bet = 0,
+                                        GameStarted = true,
+                                        GameId = botGame.Id
+                                    };
+                                }
+
+                                await Groups.AddToGroupAsync(callerId, $"game1vs1_{botGame.Id}");
+
+                                GameMessage botMsgP1 = new GameMessage
+                                {
+                                    game = botGame.Id,
+                                    order = 99,
+                                    content = $"{callerId}|{playerName}|{botConnId}|{opponentUser.Username}|1"
+                                };
+
+                                Console.WriteLine($"[TournamentBot] Partida de torneo iniciada en {roomKey}: {playerName} vs Bot '{opponentUser.Username}' (Juego #{botGame.Id})");
+                                await Clients.Client(callerId).SendAsync("MatchFound", botMsgP1);
+                                return;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        await Clients.Caller.SendAsync("RoomFull1v1", new { message = "Identificador de mesa de torneo inválido." });
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[Tournament Join Auth Error] {ex.Message}");
+                }
             }
 
 
