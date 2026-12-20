@@ -2,8 +2,11 @@ using System;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using PericonAPI.Classes;
 using PericonAPI.Data;
+using PericonAPI.Hubs;
 using PericonAPI.Models;
 
 namespace PericonAPI.Controllers
@@ -13,10 +16,17 @@ namespace PericonAPI.Controllers
     public class TournamentController : ControllerBase
     {
         private readonly AppDbContext _context;
+        private readonly IFcmPushService _fcmPush;
+        private readonly IHubContext<MessagingHub> _hubContext;
 
-        public TournamentController(AppDbContext context)
+        public TournamentController(
+            AppDbContext context,
+            IFcmPushService fcmPush,
+            IHubContext<MessagingHub> hubContext)
         {
             _context = context;
+            _fcmPush = fcmPush;
+            _hubContext = hubContext;
         }
 
         public class JoinTournamentDto
@@ -46,7 +56,7 @@ namespace PericonAPI.Controllers
             {
                 tournament = new Tournament
                 {
-                    Name = "Torneo Piloto Casona (Privado)",
+                    Name = "Torneo Diario Casona (8:00 PM)",
                     IsPrivate = true,
                     Password = "PERICON2026",
                     BuyInCoins = 50,
@@ -55,9 +65,16 @@ namespace PericonAPI.Controllers
                     Status = "Inscripciones",
                     TotalPot = 200,
                     HouseCommission = 20,
+                    ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc(),
+                    ReminderSent = false,
                     CreatedAt = DateTime.UtcNow
                 };
                 _context.Tournaments.Add(tournament);
+                await _context.SaveChangesAsync();
+            }
+            else if (tournament.Status == "Inscripciones" && !tournament.ScheduledStartAtUtc.HasValue)
+            {
+                tournament.ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc();
                 await _context.SaveChangesAsync();
             }
             else if (tournament.Status == "Inscripciones" && tournament.MaxParticipants == 8)
@@ -98,6 +115,9 @@ namespace PericonAPI.Controllers
                     houseCommission = tournament.HouseCommission,
                     winnerUsername = tournament.WinnerUsername,
                     runnerUpUsername = tournament.RunnerUpUsername,
+                    scheduledStartAtUtc = tournament.ScheduledStartAtUtc,
+                    scheduledStartVzla = TournamentScheduler.FormatScheduledVzla(tournament.ScheduledStartAtUtc),
+                    graceMinutes = TournamentScheduler.GraceMinutes,
                     startedAt = tournament.StartedAt,
                     finishedAt = tournament.FinishedAt
                 },
@@ -201,117 +221,25 @@ namespace PericonAPI.Controllers
             tournament.CurrentParticipants = currentCount + 1;
             tournament.TotalPot = tournament.CurrentParticipants * tournament.BuyInCoins;
             tournament.HouseCommission = (int)Math.Round(tournament.TotalPot * 0.10);
-
-            // Si se completa el cupo de jugadores, inicializar el bracket
-            if (tournament.CurrentParticipants == tournament.MaxParticipants)
+            if (!tournament.ScheduledStartAtUtc.HasValue)
             {
-                var allParticipants = await _context.TournamentParticipants
-                    .Where(p => p.TournamentId == tournament.Id)
-                    .OrderBy(p => p.SlotIndex)
-                    .ToListAsync();
-                allParticipants.Add(participant);
-
-                tournament.StartedAt = DateTime.UtcNow;
-
-                if (tournament.MaxParticipants == 4)
-                {
-                    // Torneo de 4 Jugadores: Inicia directamente en Semifinales
-                    tournament.Status = "Semifinal";
-
-                    // Semifinales (2 partidas para 4 jugadores)
-                    for (int i = 0; i < 2; i++)
-                    {
-                        var p1 = allParticipants[i * 2];
-                        var p2 = allParticipants[i * 2 + 1];
-
-                        _context.TournamentMatches.Add(new TournamentMatch
-                        {
-                            TournamentId = tournament.Id,
-                            Round = "Semifinal",
-                            MatchIndex = i,
-                            PlayerOneId = p1.UserId,
-                            PlayerOneUsername = p1.Username,
-                            PlayerTwoId = p2.UserId,
-                            PlayerTwoUsername = p2.Username,
-                            Status = "EnJuego",
-                            UpdatedAt = DateTime.UtcNow
-                        });
-                    }
-
-                    // Gran Final (1 partida vacía esperando ganadores de Semifinales)
-                    _context.TournamentMatches.Add(new TournamentMatch
-                    {
-                        TournamentId = tournament.Id,
-                        Round = "Final",
-                        MatchIndex = 0,
-                        Status = "Pendiente",
-                        UpdatedAt = DateTime.UtcNow
-                    });
-                }
-                else
-                {
-                    // Torneo de 8 Jugadores: Inicia en Cuartos de Final
-                    tournament.Status = "Cuartos";
-
-                    // Cuartos de Final (4 partidas)
-                    for (int i = 0; i < 4; i++)
-                    {
-                        var p1 = allParticipants[i * 2];
-                        var p2 = allParticipants[i * 2 + 1];
-
-                        _context.TournamentMatches.Add(new TournamentMatch
-                        {
-                            TournamentId = tournament.Id,
-                            Round = "Cuartos",
-                            MatchIndex = i,
-                            PlayerOneId = p1.UserId,
-                            PlayerOneUsername = p1.Username,
-                            PlayerTwoId = p2.UserId,
-                            PlayerTwoUsername = p2.Username,
-                            Status = "EnJuego",
-                            UpdatedAt = DateTime.UtcNow
-                        });
-                    }
-
-                    // Semifinales (2 partidas vacías esperando ganadores)
-                    for (int i = 0; i < 2; i++)
-                    {
-                        _context.TournamentMatches.Add(new TournamentMatch
-                        {
-                            TournamentId = tournament.Id,
-                            Round = "Semifinal",
-                            MatchIndex = i,
-                            Status = "Pendiente",
-                            UpdatedAt = DateTime.UtcNow
-                        });
-                    }
-
-                    // Gran Final (1 partida vacía)
-                    _context.TournamentMatches.Add(new TournamentMatch
-                    {
-                        TournamentId = tournament.Id,
-                        Round = "Final",
-                        MatchIndex = 0,
-                        Status = "Pendiente",
-                        UpdatedAt = DateTime.UtcNow
-                    });
-                }
+                tournament.ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc();
             }
 
             await _context.SaveChangesAsync();
 
-            // Si el torneo se llenó con bots de prueba, auto-resolver cruces Bot vs Bot
-            if (tournament.Status == "Semifinal")
-            {
-                await AutoResolveBotVsBotMatchesAsync(tournament.Id);
-            }
+            string schedLabel = TournamentScheduler.FormatScheduledVzla(tournament.ScheduledStartAtUtc);
+            string joinMsg = tournament.CurrentParticipants >= tournament.MaxParticipants
+                ? $"¡Inscripción exitosa! Cupo completo ({tournament.CurrentParticipants}/{tournament.MaxParticipants}). El torneo arranca automáticamente {schedLabel} (3 min de gracia)."
+                : $"¡Inscripción exitosa! Te avisaremos 15 min antes. Inicio fijo: {schedLabel}.";
 
             return Ok(new
             {
-                message = "¡Inscripción exitosa al torneo!",
+                message = joinMsg,
                 slotIndex = participant.SlotIndex,
                 currentParticipants = tournament.CurrentParticipants,
                 status = tournament.Status,
+                scheduledStartVzla = schedLabel,
                 userCoins = user.Coins
             });
         }
@@ -348,119 +276,25 @@ namespace PericonAPI.Controllers
                 });
             }
 
-            var participants = await _context.TournamentParticipants
-                .Where(p => p.TournamentId == tournament.Id)
-                .OrderBy(p => p.SlotIndex)
-                .ToListAsync();
+            var (ok, msg, newStatus) = await TournamentScheduler.StartWithExactRulesAsync(
+                _context,
+                tournament,
+                _fcmPush,
+                _hubContext,
+                createNextDayOnCancel: false,
+                DateTime.UtcNow
+            );
 
-            if (participants.Count < 2)
+            if (!ok)
             {
-                return BadRequest(new { message = $"Se requieren al menos 2 jugadores para iniciar. Actualmente hay {participants.Count} inscritos." });
+                return BadRequest(new { message = msg, status = newStatus });
             }
-
-            tournament.StartedAt = DateTime.UtcNow;
-
-            // Limpiar partidas pendientes previas si existieran
-            var existingMatches = await _context.TournamentMatches.Where(m => m.TournamentId == tournament.Id).ToListAsync();
-            _context.TournamentMatches.RemoveRange(existingMatches);
-
-            if (participants.Count >= 4)
-            {
-                tournament.Status = "Semifinal";
-                tournament.MaxParticipants = 4;
-
-                // Semifinales (2 partidas para 4 jugadores)
-                for (int i = 0; i < 2; i++)
-                {
-                    var p1 = participants[i * 2];
-                    var p2 = participants[i * 2 + 1];
-
-                    _context.TournamentMatches.Add(new TournamentMatch
-                    {
-                        TournamentId = tournament.Id,
-                        Round = "Semifinal",
-                        MatchIndex = i,
-                        PlayerOneId = p1.UserId,
-                        PlayerOneUsername = p1.Username,
-                        PlayerTwoId = p2.UserId,
-                        PlayerTwoUsername = p2.Username,
-                        Status = "EnJuego",
-                        UpdatedAt = DateTime.UtcNow
-                    });
-                }
-
-                // Gran Final
-                _context.TournamentMatches.Add(new TournamentMatch
-                {
-                    TournamentId = tournament.Id,
-                    Round = "Final",
-                    MatchIndex = 0,
-                    Status = "Pendiente",
-                    UpdatedAt = DateTime.UtcNow
-                });
-            }
-            else if (participants.Count == 3)
-            {
-                // 3 Jugadores: participants[0] recibe pase directo (BYE) a la Final (PlayerTwo,
-                // para que el ganador de la Semifinal MatchIndex=0 llene PlayerOne automáticamente en MessagingHub).
-                tournament.Status = "Semifinal";
-                tournament.MaxParticipants = 3;
-
-                _context.TournamentMatches.Add(new TournamentMatch
-                {
-                    TournamentId = tournament.Id,
-                    Round = "Semifinal",
-                    MatchIndex = 0,
-                    PlayerOneId = participants[1].UserId,
-                    PlayerOneUsername = participants[1].Username,
-                    PlayerTwoId = participants[2].UserId,
-                    PlayerTwoUsername = participants[2].Username,
-                    Status = "EnJuego",
-                    UpdatedAt = DateTime.UtcNow
-                });
-
-                _context.TournamentMatches.Add(new TournamentMatch
-                {
-                    TournamentId = tournament.Id,
-                    Round = "Final",
-                    MatchIndex = 0,
-                    PlayerTwoId = participants[0].UserId,
-                    PlayerTwoUsername = participants[0].Username,
-                    Status = "Pendiente",
-                    UpdatedAt = DateTime.UtcNow
-                });
-            }
-            else
-            {
-                // 2 Jugadores: Cruce directo a la Gran Final
-                tournament.Status = "Final";
-                tournament.MaxParticipants = 2;
-
-                _context.TournamentMatches.Add(new TournamentMatch
-                {
-                    TournamentId = tournament.Id,
-                    Round = "Final",
-                    MatchIndex = 0,
-                    PlayerOneId = participants[0].UserId,
-                    PlayerOneUsername = participants[0].Username,
-                    PlayerTwoId = participants[1].UserId,
-                    PlayerTwoUsername = participants[1].Username,
-                    Status = "EnJuego",
-                    UpdatedAt = DateTime.UtcNow
-                });
-            }
-
-            await _context.SaveChangesAsync();
-
-            // Si alguna semifinal es Bot vs Bot, resolverla automáticamente para que el bot ganador avance a la Final
-            await AutoResolveBotVsBotMatchesAsync(tournament.Id);
 
             return Ok(new
             {
-                message = "¡Torneo iniciado exitosamente! Las mesas están listas para jugar.",
-                status = tournament.Status,
-                tournamentId = tournament.Id,
-                participantsCount = participants.Count
+                message = msg,
+                status = newStatus,
+                tournamentId = tournament.Id
             });
         }
 
@@ -718,7 +552,9 @@ namespace PericonAPI.Controllers
                 Status = "Inscripciones",
                 TotalPot = 200,
                 HouseCommission = 20,
-                CreatedAt = DateTime.UtcNow
+                CreatedAt = DateTime.UtcNow,
+                ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc(),
+                ReminderSent = false
             };
 
             _context.Tournaments.Add(newTournament);

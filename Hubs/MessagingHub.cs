@@ -2934,6 +2934,16 @@ namespace PericonAPI.Hubs
 
             if (g.IsBotMatch)
             {
+                // En partidas de torneo: siempre 50/50 puro, sin defensa de la casa ni rachas forzadas
+                if (!string.IsNullOrEmpty(g.RoomName) && g.RoomName.StartsWith("sala-torneo-", StringComparison.OrdinalIgnoreCase))
+                {
+                    g.BotDifficulty = "facil";
+                    g.UserBalanceMode = UserBotBalanceMode.Normal;
+                    g.IsTargetedForStabilization = false;
+                    g.MustFavorUserToBreakStreak = false;
+                    g.MustFavorBotToBreakStreak = false;
+                }
+                else
                 try
                 {
                     using var scope = _scopeFactory.CreateScope();
@@ -11937,7 +11947,11 @@ namespace PericonAPI.Hubs
                                         Coins = 0, // Entrada ya descontada al inscribirse en el torneo
                                         IsBotMatch = true,
                                         BotId = opponentUser.Id,
-                                        BotDifficulty = (GamePlayOneVsOne.BotDifficultyMode ?? "medio").Trim().ToLowerInvariant(),
+                                        BotDifficulty = "facil", // Torneo: siempre 50/50 puro, sin ventaja de la casa
+                                        UserBalanceMode = UserBotBalanceMode.Normal,
+                                        IsTargetedForStabilization = false,
+                                        MustFavorBotToBreakStreak = false,
+                                        MustFavorUserToBreakStreak = false,
                                         NamePOne = playerName,
                                         NamePTwo = opponentUser.Username,
                                         UserIdPOne = callerUserId > 0 ? callerUserId.ToString() : userId,

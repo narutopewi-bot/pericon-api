@@ -360,5 +360,33 @@ namespace PericonAPI.Hubs
                 Console.WriteLine($"[MatchPersistence Broadcast Error] {ex.Message}");
             }
         }
+
+        public static bool HasActiveTournamentGame(string roomKey)
+        {
+            if (string.IsNullOrWhiteSpace(roomKey)) return false;
+            lock (games)
+            {
+                return games.Any(g => g != null && g.IsActive && !g.IsFinished && !g.HasPaidOut &&
+                    string.Equals(g.RoomName, roomKey, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
+        public static HashSet<string> GetSeatedIdentifiersInRoom1v1(string roomKey)
+        {
+            var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(roomKey)) return result;
+            lock (rooms1v1Lock)
+            {
+                if (rooms1v1.TryGetValue(roomKey.Trim().ToLowerInvariant(), out var session) && session != null)
+                {
+                    foreach (var seat in session.Seats.Where(s => s.IsConnected))
+                    {
+                        if (!string.IsNullOrWhiteSpace(seat.UserId)) result.Add(seat.UserId.Trim());
+                        if (!string.IsNullOrWhiteSpace(seat.Name)) result.Add(seat.Name.Trim());
+                    }
+                }
+            }
+            return result;
+        }
     }
 }

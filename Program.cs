@@ -94,6 +94,7 @@ builder.Services.AddHttpClient();
 builder.Services.AddScoped<INotificationService, NotificationService>();
 builder.Services.AddSingleton<ITesoroPagosService, TesoroPagosService>();
 builder.Services.AddSingleton<IFcmPushService, FcmPushService>();
+builder.Services.AddHostedService<TournamentScheduler>();
 
 var app = builder.Build();
 
@@ -526,6 +527,27 @@ using (var scope = app.Services.CreateScope())
         {
             Console.WriteLine($"[Startup] Error inicializando EmailVerificationCodes: {ex.Message}");
         }
+    }
+
+    // Migración automática: Horario fijo 8:00 PM VET y gracia 3 min en Torneos
+    try
+    {
+        if (db.Database.IsSqlite())
+        {
+            try { db.Database.ExecuteSqlRaw("ALTER TABLE Tournaments ADD COLUMN ScheduledStartAtUtc TEXT NULL;"); } catch { }
+            try { db.Database.ExecuteSqlRaw("ALTER TABLE Tournaments ADD COLUMN ReminderSent INTEGER NOT NULL DEFAULT 0;"); } catch { }
+            try { db.Database.ExecuteSqlRaw("ALTER TABLE TournamentMatches ADD COLUMN MatchOpenedAtUtc TEXT NULL;"); } catch { }
+        }
+        else
+        {
+            try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Tournaments"" ADD COLUMN IF NOT EXISTS ""ScheduledStartAtUtc"" TIMESTAMP WITH TIME ZONE NULL;"); } catch { }
+            try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Tournaments"" ADD COLUMN IF NOT EXISTS ""ReminderSent"" BOOLEAN NOT NULL DEFAULT FALSE;"); } catch { }
+            try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""TournamentMatches"" ADD COLUMN IF NOT EXISTS ""MatchOpenedAtUtc"" TIMESTAMP WITH TIME ZONE NULL;"); } catch { }
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[Startup] Error migrando columnas de Torneos: {ex.Message}");
     }
 
     // Migración automática: Snapshots de partidas activas (reconexión tras deploy/reinicio)
