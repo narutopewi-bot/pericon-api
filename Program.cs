@@ -528,6 +528,41 @@ using (var scope = app.Services.CreateScope())
         }
     }
 
+    // Migración automática: Snapshots de partidas activas (reconexión tras deploy/reinicio)
+    try
+    {
+        if (db.Database.IsSqlite())
+        {
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS ActiveMatchSnapshots (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    MatchKey TEXT NOT NULL,
+                    MatchType TEXT NOT NULL DEFAULT '1v1',
+                    PayloadJson TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL
+                );
+            ");
+            db.Database.ExecuteSqlRaw(@"CREATE UNIQUE INDEX IF NOT EXISTS IX_ActiveMatchSnapshots_MatchKey ON ActiveMatchSnapshots(MatchKey);");
+        }
+        else
+        {
+            db.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS ""ActiveMatchSnapshots"" (
+                    ""Id"" SERIAL PRIMARY KEY,
+                    ""MatchKey"" VARCHAR(128) NOT NULL,
+                    ""MatchType"" VARCHAR(20) NOT NULL DEFAULT '1v1',
+                    ""PayloadJson"" TEXT NOT NULL,
+                    ""UpdatedAt"" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+            ");
+            db.Database.ExecuteSqlRaw(@"CREATE UNIQUE INDEX IF NOT EXISTS ""IX_ActiveMatchSnapshots_MatchKey"" ON ""ActiveMatchSnapshots""(""MatchKey"");");
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[Startup] Error inicializando ActiveMatchSnapshots: {ex.Message}");
+    }
+
     // Migración automática: Tokens Push FCM (pantalla bloqueada en APK/Android)
     try
     {
@@ -1290,4 +1325,29 @@ if (app.Environment.IsDevelopment())
 // app.UseHttpsRedirection();
 app.UseAuthorization();
 app.MapControllers();
+// Restaurar partidas activas desde PostgreSQL al arrancar y guardar al detenerse
+try
+{
+    MessagingHub.RestoreActiveMatchesFromDbAsync().GetAwaiter().GetResult();
+}
+catch (Exception ex)
+{
+    Console.WriteLine($"[Startup] Error restaurando partidas activas: {ex.Message}");
+}
+
+app.Lifetime.ApplicationStopping.Register(() =>
+{
+    Console.WriteLine("[Lifecycle] Apagado detectado: avisando jugadores y guardando partidas activas en PostgreSQL...");
+    try
+    {
+        var notifyTask = MessagingHub.BroadcastServerRestartingAsync();
+        var saveTask = MessagingHub.SaveActiveMatchesSnapshotAsync(isShutdown: true);
+        Task.WhenAll(notifyTask, saveTask).Wait(TimeSpan.FromSeconds(5));
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[Lifecycle Error] {ex.Message}");
+    }
+});
+
 app.Run();

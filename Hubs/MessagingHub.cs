@@ -160,7 +160,7 @@ namespace PericonAPI.Hubs
 
 
 
-    public class MessagingHub : Hub
+    public partial class MessagingHub : Hub
 
     {
 
@@ -243,6 +243,8 @@ namespace PericonAPI.Hubs
                     Console.WriteLine("[BotNameRotator] Centinela de rotación diaria (cada 24h) iniciado (revisión cada 5 min).");
 
                 }
+
+                StartSnapshotTimer();
 
             }
 
@@ -9172,6 +9174,12 @@ namespace PericonAPI.Hubs
 
 
                 var now = DateTime.UtcNow;
+
+                // Ventana de gracia tras restaurar partidas desde PostgreSQL (evita cancelar mesas mientras los clientes reconectan)
+                if (_lastSnapshotRestoreUtc != DateTime.MinValue && (now - _lastSnapshotRestoreUtc).TotalSeconds < 45)
+                {
+                    return;
+                }
 
 
 
