@@ -16,6 +16,17 @@ namespace PericonAPI.Controllers
             _context = context;
         }
 
+        [HttpGet("active-match")]
+        public IActionResult GetActiveMatchForReconnect([FromQuery] string? userId = null, [FromQuery] string? username = null)
+        {
+            var active = PericonAPI.Hubs.MessagingHub.GetActiveMatchForUser(userId, username);
+            if (active == null)
+            {
+                return Ok(new { hasActiveMatch = false });
+            }
+            return Ok(active);
+        }
+
         [HttpGet("{identifier}/profile")]
         public async Task<IActionResult> GetProfile(string identifier, [FromQuery] string? email = null, [FromQuery] string? username = null)
         {
