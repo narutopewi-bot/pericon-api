@@ -2815,7 +2815,7 @@ namespace PericonAPI.Controllers
                     cleanDigits = "58" + cleanDigits;
                 }
 
-                var customMsg = $"¡Hola {c.username}! Saludos de parte de El Pericón Criollo 🌵. Felicitaciones por tus victorias en el juego 🏆. Te acabamos de recargar 300 MONEDAS DE CORTESÍA en tu cuenta para que compitas en el Ranking Diario (¡ahora con solo 2 victorias clasificas para cobrar monedas y premios en Pago Móvil 💸!). ¡Entra ya!: https://pericon.lat";
+                var customMsg = $"¡Hola {c.username}! Saludos de parte de El Pericón. Te acabamos de regalar 300 MONEDAS DE CORTESÍA en tu cuenta para que sigas compitiendo y pruebes la gran novedad: ¡A partir de hoy YA ESTÁN ACTIVOS los Torneos Diarios en El Pericón, SIN CLAVE y abiertos para todos!\n\n📋 Reglas del Torneo:\n• Cupo: 4 jugadores por sala (eliminación directa: 2 Semifinales y Gran Final).\n• Entrada: 1.000 monedas por jugador.\n• Premio al Campeón: 3.600 monedas (90% del pozo de 4.000) acreditadas directo a tu monedero.\n• Horario fijo: Todos los días a las 8:00 PM (hora Venezuela).\n• Recordatorio automático 15 min antes y 3 min de gracia para entrar a tu mesa.\n• Si hay menos de 4 inscritos: 1 = se cancela y reembolsa; 2 = Gran Final directa por su pozo (premio 1.800); 3 = el 4to cupo se completa automáticamente.\n• Al llenarse una sala se abre otra automáticamente.\n\n¡Entra ya desde el botón TORNEO 4P en https://pericon.lat !";
 
                 return new
                 {

@@ -1291,21 +1291,6 @@ using (var scope = app.Services.CreateScope())
             db.SaveChanges();
             Console.WriteLine("[PromoCode] Código promocional de Modo Demo 'DEMO400' (+100 monedas) activado.");
         }
-
-        if (!db.PromoCodes.Any(p => p.Code == "TORNEO300"))
-        {
-            db.PromoCodes.Add(new PromoCode
-            {
-                Code = "TORNEO300",
-                CoinsReward = 300,
-                MaxUses = 500,
-                TimesUsed = 0,
-                IsActive = true,
-                CreatedAt = DateTime.UtcNow
-            });
-            db.SaveChanges();
-            Console.WriteLine("[PromoCode] Código promocional de lanzamiento de Torneos 'TORNEO300' (+300 monedas) activado.");
-        }
     }
     catch (Exception ex)
     {
