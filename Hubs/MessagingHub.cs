@@ -4819,7 +4819,8 @@ namespace PericonAPI.Hubs
 
                 int stake = games[numg].CurrentStake > 0 ? games[numg].CurrentStake : 1;
 
-
+                bool deferP1Payout = false;
+                bool deferP2Payout = false;
 
                 if (trickWinnerIsPlayerOne)
 
@@ -4910,11 +4911,8 @@ namespace PericonAPI.Hubs
 
 
                         if (isP1Winner)
-
                         {
-
-                            await ProcessMatchPayout(numg, games[numg].IdPOne, games[numg].IdPTwo, "VictoriaPorPuntos");
-
+                            deferP1Payout = true;
                         }
 
 
@@ -5025,7 +5023,7 @@ namespace PericonAPI.Hubs
 
                             }
 
-                            await ProcessMatchPayout(numg, games[numg].IdPTwo, games[numg].IdPOne, "VictoriaPorPuntos");
+                            deferP2Payout = true;
 
                         }
 
@@ -5102,6 +5100,16 @@ namespace PericonAPI.Hubs
                 }
 
                 await Clients.Client(Context.ConnectionId).SendAsync("ReasonRound1vs1", rdef);
+
+                // Liquidar DESPUÉS de enviar la carta de respuesta para que ambos jugadores vean la carta decisiva (Tumba)
+                if (deferP1Payout)
+                {
+                    await ProcessMatchPayout(numg, games[numg].IdPOne, games[numg].IdPTwo, "VictoriaPorPuntos");
+                }
+                else if (deferP2Payout)
+                {
+                    await ProcessMatchPayout(numg, games[numg].IdPTwo, games[numg].IdPOne, "VictoriaPorPuntos");
+                }
 
 
 
@@ -5460,34 +5468,23 @@ namespace PericonAPI.Hubs
 
 
             // Notificar al ganador que el oponente se rindió
-
             await Clients.Client(winnerId).SendAsync("OpponentSurrendered", new
-
             {
-
+                winnerId = winnerId,
+                loserId = loserId,
                 message = "🏆 ¡Tu contrincante ha abandonado la partida! Has ganado automáticamente el premio."
-
             });
 
-
-
-            // Notificar al que se rindió
-
-            await Clients.Client(loserId).SendAsync("YouSurrendered", new
-
+            // Notificar ÚNICAMENTE al jugador que se rindió (JAMAŚ al grupo completo, para no mostrar derrota al ganador)
+            if (!string.IsNullOrEmpty(loserId))
             {
-
-                message = "Has abandonado la partida. Tu contrincante fue declarado ganador."
-
-            });
-
-            await Clients.Group($"game1vs1_{move.game}").SendAsync("YouSurrendered", new
-
-            {
-
-                message = "Has abandonado la partida. Tu contrincante fue declarado ganador."
-
-            });
+                await Clients.Client(loserId).SendAsync("YouSurrendered", new
+                {
+                    winnerId = winnerId,
+                    loserId = loserId,
+                    message = "Has abandonado la partida. Tu contrincante fue declarado ganador."
+                });
+            }
 
         }
 
@@ -5696,36 +5693,22 @@ namespace PericonAPI.Hubs
 
 
             await Clients.Client(winnerId).SendAsync("OpponentSurrendered", new
-
             {
-
+                winnerId = winnerId,
+                loserId = loserId,
                 message = "🏆 ¡Tu contrincante no respondió a tiempo y abandonó la partida! Has ganado la partida."
-
             });
 
-
-
+            // Notificar ÚNICAMENTE al perdedor (JAMAŚ al grupo completo, para no mostrar derrota al ganador)
             if (!string.IsNullOrEmpty(loserId))
-
             {
-
                 await Clients.Client(loserId).SendAsync("YouSurrendered", new
-
                 {
-
+                    winnerId = winnerId,
+                    loserId = loserId,
                     message = "Partida perdida por tiempo agotado o desconexión."
-
                 });
-
             }
-
-            await Clients.Group($"game1vs1_{game.Id}").SendAsync("YouSurrendered", new
-
-            {
-
-                message = "Partida perdida por tiempo agotado o desconexión."
-
-            });
 
         }
 
@@ -8473,13 +8456,8 @@ namespace PericonAPI.Hubs
 
 
 
-                    if (isP1Winner)
-
-                    {
-
-                        await ProcessMatchPayoutCore(numg, targetGame.IdPOne, targetGame.IdPTwo, "VictoriaPorPuntos");
-
-                    }
+                    // Enviar la carta del bot PRIMERO; liquidar después para que el jugador siempre vea la carta decisiva en mesa (Tumba)
+                    // (Se invoca ProcessMatchPayoutCore tras SendAsync("ResponseCard1vs1", sentence))
 
                 }
 
@@ -8559,13 +8537,7 @@ namespace PericonAPI.Hubs
 
 
 
-                    if (isP2Winner)
-
-                    {
-
-                        await ProcessMatchPayoutCore(numg, targetGame.IdPTwo, targetGame.IdPOne, "VictoriaPorPuntos");
-
-                    }
+                    // Liquidación diferida hasta después de enviar ResponseCard1vs1
 
                 }
 
@@ -8602,6 +8574,16 @@ namespace PericonAPI.Hubs
 
 
             await _staticHubContext.Clients.Client(targetGame.IdPOne).SendAsync("ResponseCard1vs1", sentence);
+
+            // Liquidar DESPUÉS de enviar la carta del rival para que el cliente nunca pierda sin ver la carta en Tumba
+            if (isP1Winner)
+            {
+                await ProcessMatchPayoutCore(numg, targetGame.IdPOne, targetGame.IdPTwo, "VictoriaPorPuntos");
+            }
+            else if (isP2Winner)
+            {
+                await ProcessMatchPayoutCore(numg, targetGame.IdPTwo, targetGame.IdPOne, "VictoriaPorPuntos");
+            }
 
 
 
@@ -9381,28 +9363,17 @@ namespace PericonAPI.Hubs
 
 
 
-                    // Caso B: Partida contra BOT donde el humano se desconectó por más de 60 segundos
-
-                    // -> Se adjudica victoria al Bot (la casa gana por abandono del usuario, no reembolso)
-
+                    // Caso B: Partida contra BOT donde el humano se desconectó por más de 180 segundos (3 min de gracia para reconectar)
+                    // El bot espera con calma mientras el jugador recupera su internet o reabre el teléfono.
                     if (g.IsBotMatch && !p1Alive && g.P1DisconnectedAt.HasValue)
-
                     {
-
                         var p1Elapsed = (now - g.P1DisconnectedAt.Value).TotalSeconds;
-
-                        if (p1Elapsed >= 60)
-
+                        if (p1Elapsed >= 180)
                         {
-
                             Console.WriteLine($"[GameScavenger] Partida {g.Id} contra bot abandonada por humano (desconectado {p1Elapsed:F0}s). Adjudicando victoria al Bot...");
-
                             await ExecuteScavengerPayout(numg, g.IdPTwo, g.IdPOne, "AbandonoContraBot");
-
                             continue;
-
                         }
-
                     }
 
 

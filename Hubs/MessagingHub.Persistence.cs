@@ -361,6 +361,58 @@ namespace PericonAPI.Hubs
             }
         }
 
+        public static object? GetActiveMatchForUser(string? userId, string? username)
+        {
+            string cleanUid = (userId ?? "").Trim();
+            string cleanName = (username ?? "").Trim();
+            if (string.IsNullOrEmpty(cleanUid) && string.IsNullOrEmpty(cleanName)) return null;
+
+            lock (games)
+            {
+                var now = DateTime.UtcNow;
+                var match = games.FirstOrDefault(g =>
+                {
+                    if (g == null || !g.IsActive || g.IsFinished || g.HasPaidOut) return false;
+                    bool isP1 = (!string.IsNullOrEmpty(cleanUid) && string.Equals(g.UserIdPOne, cleanUid, StringComparison.OrdinalIgnoreCase)) ||
+                                (!string.IsNullOrEmpty(cleanName) && string.Equals(g.NamePOne?.Trim(), cleanName, StringComparison.OrdinalIgnoreCase));
+                    bool isP2 = !g.IsBotMatch && (
+                                (!string.IsNullOrEmpty(cleanUid) && string.Equals(g.UserIdPTwo, cleanUid, StringComparison.OrdinalIgnoreCase)) ||
+                                (!string.IsNullOrEmpty(cleanName) && string.Equals(g.NamePTwo?.Trim(), cleanName, StringComparison.OrdinalIgnoreCase)));
+                    return isP1 || isP2;
+                });
+
+                if (match == null) return null;
+
+                bool isPlayerOne = (!string.IsNullOrEmpty(cleanUid) && string.Equals(match.UserIdPOne, cleanUid, StringComparison.OrdinalIgnoreCase)) ||
+                                   (!string.IsNullOrEmpty(cleanName) && string.Equals(match.NamePOne?.Trim(), cleanName, StringComparison.OrdinalIgnoreCase));
+
+                int maxGrace = match.IsBotMatch ? 180 : 60;
+                DateTime? discAt = isPlayerOne ? match.P1DisconnectedAt : match.P2DisconnectedAt;
+                int elapsed = discAt.HasValue ? (int)Math.Max(0, (now - discAt.Value).TotalSeconds) : 0;
+                int remaining = discAt.HasValue ? Math.Max(0, maxGrace - elapsed) : maxGrace;
+
+                string roomName = !string.IsNullOrWhiteSpace(match.RoomName) ? match.RoomName : $"sala-reconectar-{match.Id}";
+
+                return new
+                {
+                    hasActiveMatch = true,
+                    gameId = match.Id,
+                    roomName = roomName,
+                    isBotMatch = match.IsBotMatch,
+                    isPlayerOne = isPlayerOne,
+                    opponentName = isPlayerOne ? (match.NamePTwo ?? "Rival") : (match.NamePOne ?? "Rival"),
+                    bet = match.Coins,
+                    pointsOwn = isPlayerOne ? match.PointsOne : match.PointsTwo,
+                    pointsOpp = isPlayerOne ? match.PointsTwo : match.PointsOne,
+                    roundOwn = isPlayerOne ? match.RoundOne : match.RoundTwo,
+                    roundOpp = isPlayerOne ? match.RoundTwo : match.RoundOne,
+                    isInTumba = (isPlayerOne ? match.IsTumbaOne : match.IsTumbaTwo) || match.PointsOne >= 9 || match.PointsTwo >= 9,
+                    maxGraceSeconds = maxGrace,
+                    graceRemainingSeconds = remaining
+                };
+            }
+        }
+
         public static bool HasActiveTournamentGame(string roomKey)
         {
             if (string.IsNullOrWhiteSpace(roomKey)) return false;
