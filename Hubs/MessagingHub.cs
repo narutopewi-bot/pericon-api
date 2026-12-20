@@ -5835,6 +5835,24 @@ namespace PericonAPI.Hubs
 
             bool isTournamentFinal = false;
 
+            int payoutTournamentId = 0;
+
+            string payoutTournamentName = "";
+
+            string payoutTournamentRound = "";
+
+            int payoutTournamentBuyIn = 0;
+
+            int payoutTournamentTotalPot = 0;
+
+            int payoutTournamentCommission = 0;
+
+            int payoutTournamentPrize = 0;
+
+            bool payoutFinalReady = false;
+
+            string payoutFinalRoomName = "";
+
 
 
             int bet = isTournamentMatch ? 0 : (game.Coins > 0 ? game.Coins : 200);
@@ -6464,6 +6482,24 @@ namespace PericonAPI.Hubs
 
                                     {
 
+                                        payoutTournamentId = tournament.Id;
+
+                                        payoutTournamentName = tournament.Name ?? "";
+
+                                        payoutTournamentBuyIn = tournament.BuyInCoins;
+
+                                        payoutTournamentTotalPot = tournament.TotalPot;
+
+                                        payoutTournamentCommission = tournament.HouseCommission > 0
+                                            ? tournament.HouseCommission
+                                            : (int)Math.Round(tournament.TotalPot * 0.10);
+
+                                        payoutTournamentPrize = Math.Max(0, tournament.TotalPot - payoutTournamentCommission);
+
+                                        payoutFinalRoomName = $"sala-torneo-{tournament.Id}-final";
+
+
+
                                         var tourneyMatch = await db.TournamentMatches.FirstOrDefaultAsync(m =>
 
                                             m.TournamentId == tournamentId &&
@@ -6507,6 +6543,8 @@ namespace PericonAPI.Hubs
                                         if (tourneyMatch != null)
 
                                         {
+
+                                            payoutTournamentRound = tourneyMatch.Round ?? "";
 
                                             tourneyMatch.WinnerId = finalWinnerDbId;
 
@@ -6584,9 +6622,13 @@ namespace PericonAPI.Hubs
 
                                                         finalMatch.Status = "EnJuego";
 
+                                                        finalMatch.MatchOpenedAtUtc = DateTime.UtcNow;
+
                                                         finalMatch.UpdatedAt = DateTime.UtcNow;
 
                                                         tournament.Status = "Final";
+
+                                                        payoutFinalReady = true;
 
                                                     }
 
@@ -6633,6 +6675,8 @@ namespace PericonAPI.Hubs
                                                 }
 
                                                 winnerPrize = prize;
+
+                                                payoutTournamentPrize = prize;
 
                                             }
 
@@ -6782,7 +6826,29 @@ namespace PericonAPI.Hubs
 
                         loserName = finalLoserName,
 
-                        rivalName = finalLoserName
+                        rivalName = finalLoserName,
+
+                        isTournament = isTournamentMatch,
+
+                        isTournamentFinal = isTournamentFinal,
+
+                        tournamentId = payoutTournamentId,
+
+                        tournamentName = payoutTournamentName,
+
+                        tournamentRound = payoutTournamentRound,
+
+                        tournamentBuyIn = payoutTournamentBuyIn,
+
+                        tournamentTotalPot = payoutTournamentTotalPot,
+
+                        tournamentCommission = payoutTournamentCommission,
+
+                        tournamentPrize = payoutTournamentPrize,
+
+                        finalReady = payoutFinalReady,
+
+                        finalRoomName = payoutFinalRoomName
 
                     });
 
@@ -6824,7 +6890,29 @@ namespace PericonAPI.Hubs
 
                             loserName = finalLoserName,
 
-                            rivalName = finalWinnerName
+                            rivalName = finalWinnerName,
+
+                            isTournament = isTournamentMatch,
+
+                            isTournamentFinal = isTournamentFinal,
+
+                            tournamentId = payoutTournamentId,
+
+                            tournamentName = payoutTournamentName,
+
+                            tournamentRound = payoutTournamentRound,
+
+                            tournamentBuyIn = payoutTournamentBuyIn,
+
+                            tournamentTotalPot = payoutTournamentTotalPot,
+
+                            tournamentCommission = payoutTournamentCommission,
+
+                            tournamentPrize = payoutTournamentPrize,
+
+                            finalReady = payoutFinalReady,
+
+                            finalRoomName = payoutFinalRoomName
 
                         });
 
@@ -6882,7 +6970,29 @@ namespace PericonAPI.Hubs
 
                         winnerMessage = winnerMessage,
 
-                        loserMessage = loserMessage
+                        loserMessage = loserMessage,
+
+                        isTournament = isTournamentMatch,
+
+                        isTournamentFinal = isTournamentFinal,
+
+                        tournamentId = payoutTournamentId,
+
+                        tournamentName = payoutTournamentName,
+
+                        tournamentRound = payoutTournamentRound,
+
+                        tournamentBuyIn = payoutTournamentBuyIn,
+
+                        tournamentTotalPot = payoutTournamentTotalPot,
+
+                        tournamentCommission = payoutTournamentCommission,
+
+                        tournamentPrize = payoutTournamentPrize,
+
+                        finalReady = payoutFinalReady,
+
+                        finalRoomName = payoutFinalRoomName
 
                     };
 
@@ -11895,7 +12005,15 @@ namespace PericonAPI.Hubs
 
                         if (match == null || match.Status != "EnJuego")
                         {
-                            await Clients.Caller.SendAsync("RoomFull1v1", new { message = "Esta partida de torneo no está activa todavía o ya finalizó." });
+                            await Clients.Caller.SendAsync("RoomFull1v1", new
+                            {
+                                isTournament = true,
+                                tournamentId = tId,
+                                status = match?.Status ?? "NoDisponible",
+                                message = match?.Status == "Finalizado"
+                                    ? "Esta partida del torneo ya concluyó. Revisa la llave para ver tu siguiente cruce o el resultado final."
+                                    : "Esta partida del torneo todavía no está activa. Revisa la llave para conocer el estado de tu cruce."
+                            });
                             return;
                         }
 
