@@ -3,8 +3,11 @@ using System.Linq;
 using System.Security.Claims;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using PericonAPI.Classes;
 using PericonAPI.Data;
+using PericonAPI.Hubs;
 using PericonAPI.Models;
 
 namespace PericonAPI.Controllers
@@ -14,10 +17,14 @@ namespace PericonAPI.Controllers
     public class FeedbackController : ControllerBase
     {
         private readonly AppDbContext _context;
+        private readonly IHubContext<MessagingHub> _hubContext;
+        private readonly IFcmPushService _fcmPush;
 
-        public FeedbackController(AppDbContext context)
+        public FeedbackController(AppDbContext context, IHubContext<MessagingHub> hubContext, IFcmPushService fcmPush)
         {
             _context = context;
+            _hubContext = hubContext;
+            _fcmPush = fcmPush;
         }
 
         public class CreateFeedbackDto
@@ -89,6 +96,39 @@ namespace PericonAPI.Controllers
 
             _context.PlayerFeedbacks.Add(feedback);
             await _context.SaveChangesAsync();
+
+            var snippet = feedback.Message.Length > 100
+                ? feedback.Message.Substring(0, 100) + "..."
+                : feedback.Message;
+            var feedbackTs = DateTime.UtcNow.ToString("o");
+
+            _ = _fcmPush.SendToAdminsAsync(
+                $"💬 Nuevo comentario ({feedback.Rating}★) · {feedback.Category}",
+                $"{feedback.Username}: {snippet}",
+                "FEEDBACK",
+                "/admin",
+                feedback.Id
+            );
+
+            _ = _hubContext.Clients.Group("Admins").SendAsync("ReceiveAdminAlert", new
+            {
+                id = feedback.Id,
+                type = "FEEDBACK",
+                username = feedback.Username,
+                rating = feedback.Rating,
+                category = feedback.Category,
+                message = snippet,
+                timestamp = feedbackTs
+            });
+
+            _ = _hubContext.Clients.All.SendAsync("AdminSentinelPing", new
+            {
+                id = feedback.Id,
+                type = "FEEDBACK",
+                username = feedback.Username,
+                rating = feedback.Rating,
+                timestamp = feedbackTs
+            });
 
             return Ok(new
             {

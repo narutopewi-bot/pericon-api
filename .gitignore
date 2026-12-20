@@ -6,3 +6,5 @@ obj/
 appsettings.Development.json
 *.user
 logs/
+firebase-service-account*.json
+*firebase-adminsdk*.json
