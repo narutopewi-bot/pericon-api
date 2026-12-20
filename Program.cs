@@ -996,39 +996,55 @@ using (var scope = app.Services.CreateScope())
             try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""PlatformExpenses"" ADD COLUMN IF NOT EXISTS ""BsReceived"" DECIMAL(18,2) NULL;"); } catch { }
         }
 
-        // Semillero del Torneo Piloto si no existe ninguno
+        // Semillero del Torneo Diario Público (sin clave, entrada 1000 monedas) si no existe ninguno
         if (!db.Tournaments.Any())
         {
             db.Tournaments.Add(new Tournament
             {
-                Name = "Torneo Piloto Casona (Privado)",
-                IsPrivate = true,
-                Password = "PERICON2026",
-                BuyInCoins = 50,
+                Name = "Torneo Diario El Pericón (8:00 PM)",
+                IsPrivate = false,
+                Password = "",
+                BuyInCoins = 1000,
                 MaxParticipants = 4,
                 CurrentParticipants = 0,
                 Status = "Inscripciones",
-                TotalPot = 200,
-                HouseCommission = 20,
+                TotalPot = 4000,
+                HouseCommission = 400,
+                ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc(),
                 CreatedAt = DateTime.UtcNow
             });
             db.SaveChanges();
-            Console.WriteLine("[Torneos] Torneo Piloto Casona (4 jugadores) sembrado exitosamente con contraseña PERICON2026.");
+            Console.WriteLine("[Torneos] Torneo Diario abierto (sin clave, entrada 1000 monedas) sembrado exitosamente.");
         }
         else
         {
-            var openTournament = db.Tournaments.OrderByDescending(t => t.Id).FirstOrDefault(t => t.Status == "Inscripciones" && t.MaxParticipants != 4);
-            if (openTournament != null)
+            // Abrir al público todos los torneos en inscripción (sin clave) y actualizar a 1000 monedas los que aún tienen 0 inscritos
+            var openTournaments = db.Tournaments.Where(t => t.Status == "Inscripciones").ToList();
+            bool updatedAny = false;
+            foreach (var ot in openTournaments)
             {
-                var participantCount = db.TournamentParticipants.Count(p => p.TournamentId == openTournament.Id);
-                if (participantCount == 0)
+                if (ot.IsPrivate || !string.IsNullOrEmpty(ot.Password))
                 {
-                    openTournament.MaxParticipants = 4;
-                    openTournament.TotalPot = 4 * openTournament.BuyInCoins;
-                    openTournament.HouseCommission = (int)Math.Round(openTournament.TotalPot * 0.10);
-                    db.SaveChanges();
-                    Console.WriteLine("[Torneos] Torneo activo en inscripciones ajustado a 4 jugadores.");
+                    ot.IsPrivate = false;
+                    ot.Password = "";
+                    updatedAny = true;
                 }
+
+                var participantCount = db.TournamentParticipants.Count(p => p.TournamentId == ot.Id);
+                if (participantCount == 0 && (ot.BuyInCoins != 1000 || ot.MaxParticipants != 4))
+                {
+                    ot.Name = "Torneo Diario El Pericón (8:00 PM)";
+                    ot.MaxParticipants = 4;
+                    ot.BuyInCoins = 1000;
+                    ot.TotalPot = 4000;
+                    ot.HouseCommission = 400;
+                    updatedAny = true;
+                }
+            }
+            if (updatedAny)
+            {
+                db.SaveChanges();
+                Console.WriteLine("[Torneos] Torneos abiertos actualizados: sin clave y barrera de entrada 1000 monedas (vacíos).");
             }
         }
     }
@@ -1298,6 +1314,26 @@ using (var scope = app.Services.CreateScope())
             });
             db.SaveChanges();
             Console.WriteLine("[Announcements] Anuncio de Banco del Tesoro activado con éxito.");
+        }
+        var existingTorneosAnnouncement = db.SystemAnnouncements.FirstOrDefault(a => a.Title.Contains("TORNEOS DISPONIBLES"));
+        if (existingTorneosAnnouncement == null)
+        {
+            var prevActive = db.SystemAnnouncements.Where(a => a.IsActive).ToList();
+            foreach (var prev in prevActive)
+            {
+                prev.IsActive = false;
+            }
+            db.SystemAnnouncements.Add(new SystemAnnouncement
+            {
+                Title = "¡TORNEOS DISPONIBLES EN EL PERICÓN!",
+                Message = "¡A partir de hoy ya puedes participar en nuestros Torneos Diarios a las 8:00 PM (hora Venezuela)! Sin clave y abierto para todos • Entrada: 1.000 monedas • Premio al Campeón: 3.600 monedas. ¡Inscríbete ya en el botón TORNEO 4P!",
+                Type = "torneo",
+                IsActive = true,
+                CreatedAt = DateTime.UtcNow,
+                CreatedBy = "Sistema El Pericón"
+            });
+            db.SaveChanges();
+            Console.WriteLine("[Announcements] Anuncio oficial de Torneos Diarios activado con éxito.");
         }
     }
     catch (Exception ex)
