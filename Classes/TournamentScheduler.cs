@@ -208,15 +208,15 @@ namespace PericonAPI.Classes
                 {
                     db.Tournaments.Add(new Tournament
                     {
-                        Name = "Torneo Diario Casona (8:00 PM)",
-                        IsPrivate = tournament.IsPrivate,
-                        Password = tournament.Password,
-                        BuyInCoins = tournament.BuyInCoins,
+                        Name = "Torneo Diario El Pericón (8:00 PM)",
+                        IsPrivate = false,
+                        Password = "",
+                        BuyInCoins = tournament.BuyInCoins >= 1000 ? tournament.BuyInCoins : 1000,
                         MaxParticipants = 4,
                         CurrentParticipants = 0,
                         Status = "Inscripciones",
-                        TotalPot = 4 * tournament.BuyInCoins,
-                        HouseCommission = (int)Math.Round(4 * tournament.BuyInCoins * 0.10),
+                        TotalPot = 4 * (tournament.BuyInCoins >= 1000 ? tournament.BuyInCoins : 1000),
+                        HouseCommission = (int)Math.Round(4 * (tournament.BuyInCoins >= 1000 ? tournament.BuyInCoins : 1000) * 0.10),
                         ScheduledStartAtUtc = GetNext8PmVzlaUtc(now.AddMinutes(1)),
                         ReminderSent = false,
                         CreatedAt = now

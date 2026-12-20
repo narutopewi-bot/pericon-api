@@ -10,14 +10,14 @@ namespace PericonAPI.Models
 
         [Required]
         [MaxLength(100)]
-        public string Name { get; set; } = "Torneo Casona";
+        public string Name { get; set; } = "Torneo Diario El Pericón";
 
-        public bool IsPrivate { get; set; } = true;
+        public bool IsPrivate { get; set; } = false;
 
         [MaxLength(50)]
-        public string Password { get; set; } = "PERICON2026";
+        public string Password { get; set; } = "";
 
-        public int BuyInCoins { get; set; } = 50;
+        public int BuyInCoins { get; set; } = 1000;
 
         public int MaxParticipants { get; set; } = 4;
 

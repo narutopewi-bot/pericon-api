@@ -38,10 +38,10 @@ namespace PericonAPI.Controllers
 
         public class CreateTournamentDto
         {
-            public string Name { get; set; } = "Torneo Piloto Casona";
-            public bool IsPrivate { get; set; } = true;
-            public string Password { get; set; } = "PERICON2026";
-            public int BuyInCoins { get; set; } = 50;
+            public string Name { get; set; } = "Torneo Diario El Pericón (8:00 PM)";
+            public bool IsPrivate { get; set; } = false;
+            public string Password { get; set; } = "";
+            public int BuyInCoins { get; set; } = 1000;
             public int MaxParticipants { get; set; } = 4;
         }
 
@@ -58,12 +58,12 @@ namespace PericonAPI.Controllers
                 .CountAsync(t => t.Status != "Cancelado");
             int nextNumber = todayRoomsCount + 1;
 
-            int buyIn = template?.BuyInCoins > 0 ? template.BuyInCoins : 50;
+            int buyIn = (template?.BuyInCoins ?? 0) >= 1000 ? template!.BuyInCoins : 1000;
             var newRoom = new Tournament
             {
-                Name = $"Torneo Diario Casona #{nextNumber} (8:00 PM)",
-                IsPrivate = template?.IsPrivate ?? true,
-                Password = !string.IsNullOrWhiteSpace(template?.Password) ? template!.Password : "PERICON2026",
+                Name = $"Torneo Diario #{nextNumber} (8:00 PM)",
+                IsPrivate = false,
+                Password = "",
                 BuyInCoins = buyIn,
                 MaxParticipants = 4,
                 CurrentParticipants = 0,
@@ -591,15 +591,15 @@ namespace PericonAPI.Controllers
 
             var newTournament = new Tournament
             {
-                Name = "Torneo Piloto Casona (Privado)",
-                IsPrivate = true,
-                Password = "PERICON2026",
-                BuyInCoins = 50,
+                Name = "Torneo Diario El Pericón (8:00 PM)",
+                IsPrivate = false,
+                Password = "",
+                BuyInCoins = 1000,
                 MaxParticipants = 4,
                 CurrentParticipants = 0,
                 Status = "Inscripciones",
-                TotalPot = 200,
-                HouseCommission = 20,
+                TotalPot = 4000,
+                HouseCommission = 400,
                 CreatedAt = DateTime.UtcNow,
                 ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc(),
                 ReminderSent = false
