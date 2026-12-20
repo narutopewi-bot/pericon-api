@@ -45,49 +45,72 @@ namespace PericonAPI.Controllers
             public int MaxParticipants { get; set; } = 4;
         }
 
-        [HttpGet("active")]
-        public async Task<IActionResult> GetActiveTournament()
+        private async Task<Tournament> EnsureOpenTournamentRoomAsync(Tournament? template = null)
         {
-            var tournament = await _context.Tournaments
+            var openRoom = await _context.Tournaments
+                .Where(t => t.Status == "Inscripciones" && t.CurrentParticipants < t.MaxParticipants)
                 .OrderByDescending(t => t.Id)
                 .FirstOrDefaultAsync();
 
-            if (tournament == null)
+            if (openRoom != null) return openRoom;
+
+            int todayRoomsCount = await _context.Tournaments
+                .CountAsync(t => t.Status != "Cancelado");
+            int nextNumber = todayRoomsCount + 1;
+
+            int buyIn = template?.BuyInCoins > 0 ? template.BuyInCoins : 50;
+            var newRoom = new Tournament
             {
-                tournament = new Tournament
-                {
-                    Name = "Torneo Diario Casona (8:00 PM)",
-                    IsPrivate = true,
-                    Password = "PERICON2026",
-                    BuyInCoins = 50,
-                    MaxParticipants = 4,
-                    CurrentParticipants = 0,
-                    Status = "Inscripciones",
-                    TotalPot = 200,
-                    HouseCommission = 20,
-                    ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc(),
-                    ReminderSent = false,
-                    CreatedAt = DateTime.UtcNow
-                };
-                _context.Tournaments.Add(tournament);
+                Name = $"Torneo Diario Casona #{nextNumber} (8:00 PM)",
+                IsPrivate = template?.IsPrivate ?? true,
+                Password = !string.IsNullOrWhiteSpace(template?.Password) ? template!.Password : "PERICON2026",
+                BuyInCoins = buyIn,
+                MaxParticipants = 4,
+                CurrentParticipants = 0,
+                Status = "Inscripciones",
+                TotalPot = 4 * buyIn,
+                HouseCommission = (int)Math.Round(4 * buyIn * 0.10),
+                ScheduledStartAtUtc = template?.ScheduledStartAtUtc ?? TournamentScheduler.GetNext8PmVzlaUtc(),
+                ReminderSent = false,
+                CreatedAt = DateTime.UtcNow
+            };
+            _context.Tournaments.Add(newRoom);
+            await _context.SaveChangesAsync();
+            return newRoom;
+        }
+
+        [HttpGet("active")]
+        public async Task<IActionResult> GetActiveTournament([FromQuery] int? tournamentId = null)
+        {
+            var existingTournaments = await _context.Tournaments
+                .Where(t => t.Status != "Cancelado")
+                .OrderBy(t => t.Id)
+                .ToListAsync();
+
+            // Garantizar que siempre haya una sala abierta con cupos disponibles para las 8:00 PM VET
+            var openRoom = existingTournaments
+                .LastOrDefault(t => t.Status == "Inscripciones" && t.CurrentParticipants < t.MaxParticipants);
+
+            if (openRoom == null)
+            {
+                var template = existingTournaments.LastOrDefault();
+                openRoom = await EnsureOpenTournamentRoomAsync(template);
+                existingTournaments.Add(openRoom);
+            }
+
+            foreach (var tr in existingTournaments.Where(x => x.Status == "Inscripciones" && !x.ScheduledStartAtUtc.HasValue))
+            {
+                tr.ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc();
                 await _context.SaveChangesAsync();
             }
-            else if (tournament.Status == "Inscripciones" && !tournament.ScheduledStartAtUtc.HasValue)
+
+            Tournament? tournament = null;
+            if (tournamentId.HasValue && tournamentId.Value > 0)
             {
-                tournament.ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc();
-                await _context.SaveChangesAsync();
+                tournament = existingTournaments.FirstOrDefault(t => t.Id == tournamentId.Value);
             }
-            else if (tournament.Status == "Inscripciones" && tournament.MaxParticipants == 8)
-            {
-                var pCount = await _context.TournamentParticipants.CountAsync(p => p.TournamentId == tournament.Id);
-                if (pCount == 0)
-                {
-                    tournament.MaxParticipants = 4;
-                    tournament.TotalPot = 4 * tournament.BuyInCoins;
-                    tournament.HouseCommission = (int)Math.Round(tournament.TotalPot * 0.10);
-                    await _context.SaveChangesAsync();
-                }
-            }
+            tournament ??= existingTournaments.LastOrDefault(t => t.Status == "Semifinal" || t.Status == "Final")
+                ?? openRoom;
 
             var participants = await _context.TournamentParticipants
                 .Where(p => p.TournamentId == tournament.Id)
@@ -100,8 +123,23 @@ namespace PericonAPI.Controllers
                 .ThenBy(m => m.MatchIndex)
                 .ToListAsync();
 
+            var activeList = existingTournaments
+                .Where(t => t.Status != "Finalizado" || t.Id == tournament.Id)
+                .OrderBy(t => t.Id)
+                .ToList();
+
             return Ok(new
             {
+                tournaments = activeList.Select(tr => new
+                {
+                    id = tr.Id,
+                    name = tr.Name,
+                    status = tr.Status,
+                    currentParticipants = tr.CurrentParticipants,
+                    maxParticipants = tr.MaxParticipants,
+                    isFull = tr.CurrentParticipants >= tr.MaxParticipants,
+                    scheduledStartVzla = TournamentScheduler.FormatScheduledVzla(tr.ScheduledStartAtUtc)
+                }),
                 tournament = new
                 {
                     id = tournament.Id,
@@ -228,9 +266,16 @@ namespace PericonAPI.Controllers
 
             await _context.SaveChangesAsync();
 
+            int? newOpenTournamentId = null;
+            if (tournament.CurrentParticipants >= tournament.MaxParticipants)
+            {
+                var nextRoom = await EnsureOpenTournamentRoomAsync(tournament);
+                newOpenTournamentId = nextRoom.Id;
+            }
+
             string schedLabel = TournamentScheduler.FormatScheduledVzla(tournament.ScheduledStartAtUtc);
             string joinMsg = tournament.CurrentParticipants >= tournament.MaxParticipants
-                ? $"¡Inscripción exitosa! Cupo completo ({tournament.CurrentParticipants}/{tournament.MaxParticipants}). El torneo arranca automáticamente {schedLabel} (3 min de gracia)."
+                ? $"¡Inscripción exitosa! Cupo completo ({tournament.CurrentParticipants}/{tournament.MaxParticipants}). Inicia {schedLabel} (3 min de gracia). Se habilitó otra sala abierta para nuevos jugadores."
                 : $"¡Inscripción exitosa! Te avisaremos 15 min antes. Inicio fijo: {schedLabel}.";
 
             return Ok(new
@@ -240,6 +285,7 @@ namespace PericonAPI.Controllers
                 currentParticipants = tournament.CurrentParticipants,
                 status = tournament.Status,
                 scheduledStartVzla = schedLabel,
+                newOpenTournamentId,
                 userCoins = user.Coins
             });
         }
@@ -399,6 +445,7 @@ namespace PericonAPI.Controllers
                         PlayerTwoId = p2.UserId,
                         PlayerTwoUsername = p2.Username,
                         Status = "EnJuego",
+                        MatchOpenedAtUtc = DateTime.UtcNow,
                         UpdatedAt = DateTime.UtcNow
                     });
                 }
@@ -414,6 +461,7 @@ namespace PericonAPI.Controllers
 
                 await _context.SaveChangesAsync();
                 await AutoResolveBotVsBotMatchesAsync(tournament.Id);
+                await EnsureOpenTournamentRoomAsync(tournament);
 
                 return Ok(new
                 {
