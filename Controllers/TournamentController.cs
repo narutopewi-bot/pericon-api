@@ -109,7 +109,10 @@ namespace PericonAPI.Controllers
             {
                 tournament = existingTournaments.FirstOrDefault(t => t.Id == tournamentId.Value);
             }
-            tournament ??= existingTournaments.LastOrDefault(t => t.Status == "Semifinal" || t.Status == "Final")
+            // Evitar que un torneo zombi (sin partidas activas/pendientes) secuestre la vista principal
+            tournament ??= existingTournaments.LastOrDefault(t =>
+                (t.Status == "Semifinal" || t.Status == "Final") &&
+                _context.TournamentMatches.Any(m => m.TournamentId == t.Id && (m.Status == "EnJuego" || m.Status == "Pendiente")))
                 ?? openRoom;
 
             var participants = await _context.TournamentParticipants
@@ -417,64 +420,33 @@ namespace PericonAPI.Controllers
 
             await _context.SaveChangesAsync();
 
-            // Si ya se completó el cupo (ej: 1 humano + 3 bots), arrancar llaves automáticamente
+            // Si ya se completó el cupo (ej: 1 humano + 3 bots), arrancar llaves con las reglas oficiales y notificaciones
             if (tournament.CurrentParticipants >= tournament.MaxParticipants)
             {
-                var allParticipants = await _context.TournamentParticipants
-                    .Where(p => p.TournamentId == tournament.Id)
-                    .OrderBy(p => p.SlotIndex)
-                    .ToListAsync();
-
-                var oldMatches = await _context.TournamentMatches.Where(m => m.TournamentId == tournament.Id).ToListAsync();
-                _context.TournamentMatches.RemoveRange(oldMatches);
-
-                tournament.Status = "Semifinal";
-                tournament.StartedAt = DateTime.UtcNow;
-
-                for (int i = 0; i < 2 && (i * 2 + 1) < allParticipants.Count; i++)
-                {
-                    var p1 = allParticipants[i * 2];
-                    var p2 = allParticipants[i * 2 + 1];
-                    _context.TournamentMatches.Add(new TournamentMatch
-                    {
-                        TournamentId = tournament.Id,
-                        Round = "Semifinal",
-                        MatchIndex = i,
-                        PlayerOneId = p1.UserId,
-                        PlayerOneUsername = p1.Username,
-                        PlayerTwoId = p2.UserId,
-                        PlayerTwoUsername = p2.Username,
-                        Status = "EnJuego",
-                        MatchOpenedAtUtc = DateTime.UtcNow,
-                        UpdatedAt = DateTime.UtcNow
-                    });
-                }
-
-                _context.TournamentMatches.Add(new TournamentMatch
-                {
-                    TournamentId = tournament.Id,
-                    Round = "Final",
-                    MatchIndex = 0,
-                    Status = "Pendiente",
-                    UpdatedAt = DateTime.UtcNow
-                });
-
-                await _context.SaveChangesAsync();
-                await AutoResolveBotVsBotMatchesAsync(tournament.Id);
+                var (ok, startMsg, newStatus) = await TournamentScheduler.StartWithExactRulesAsync(
+                    _context,
+                    tournament,
+                    _fcmPush,
+                    _hubContext,
+                    createNextDayOnCancel: false,
+                    DateTime.UtcNow
+                );
                 await EnsureOpenTournamentRoomAsync(tournament);
 
                 return Ok(new
                 {
-                    message = $"Se agregaron {availableBots.Count} bot(s) y el torneo arrancó. ¡Ya puedes entrar a tu mesa!",
+                    message = ok
+                        ? $"Se agregaron {availableBots.Count} bot(s). {startMsg}"
+                        : startMsg,
                     addedBots = availableBots.Select(b => b.Username).ToList(),
-                    status = tournament.Status,
+                    status = newStatus,
                     currentParticipants = tournament.CurrentParticipants
                 });
             }
 
             return Ok(new
             {
-                message = $"Se agregaron {availableBots.Count} bot(s) de prueba ({string.Join(", ", availableBots.Select(b => b.Username))}). Ahora inscríbete con la clave del torneo para jugar.",
+                message = $"Se agregaron {availableBots.Count} bot(s) de prueba ({string.Join(", ", availableBots.Select(b => b.Username))}). Ahora inscríbete en el torneo para jugar.",
                 addedBots = availableBots.Select(b => b.Username).ToList(),
                 status = tournament.Status,
                 currentParticipants = tournament.CurrentParticipants
@@ -539,6 +511,7 @@ namespace PericonAPI.Controllers
                         if (finalMatch.PlayerOneId.HasValue && finalMatch.PlayerTwoId.HasValue && tournament != null)
                         {
                             finalMatch.Status = "EnJuego";
+                            finalMatch.MatchOpenedAtUtc = DateTime.UtcNow;
                             finalMatch.UpdatedAt = DateTime.UtcNow;
                             tournament.Status = "Final";
                         }

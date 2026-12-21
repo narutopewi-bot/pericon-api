@@ -7743,18 +7743,11 @@ namespace PericonAPI.Hubs
 
                     newGame.Deck.RandomCards();
 
-                    newGame.Id = newGame.GenerateSeed(games);
-
-                    newGame.ShuffleCards_1vs1();
-
-
-
                     lock (games)
-
                     {
-
+                        newGame.Id = newGame.GenerateSeed(games);
+                        newGame.ShuffleCards_1vs1();
                         games.Add(newGame);
-
                     }
 
 

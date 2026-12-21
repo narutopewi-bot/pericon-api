@@ -18,6 +18,7 @@ namespace PericonAPI.Classes
         public const int ScheduledHourVet = 20; // 8:00 PM Hora Venezuela
         public const int GraceMinutes = 3;      // 3 minutos de gracia para entrar/reconectar
         public const int ReminderMinutesBefore = 15; // Aviso a las 7:45 PM VET
+        private static readonly SemaphoreSlim _startLock = new(1, 1);
 
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly IFcmPushService _fcmPush;
@@ -77,7 +78,7 @@ namespace PericonAPI.Classes
                     Console.WriteLine($"[TournamentScheduler Error] {ex.Message}");
                 }
 
-                await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+                await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
             }
         }
 
@@ -94,56 +95,63 @@ namespace PericonAPI.Classes
 
             foreach (var t in openTournaments)
             {
-                if (!t.ScheduledStartAtUtc.HasValue)
+                try
                 {
-                    t.ScheduledStartAtUtc = GetNext8PmVzlaUtc(now);
-                    t.ReminderSent = false;
-                    await db.SaveChangesAsync(ct);
-                }
-
-                var startUtc = t.ScheduledStartAtUtc.Value;
-
-                // Aviso 15 minutos antes (7:45 PM VET)
-                if (!t.ReminderSent && now >= startUtc.AddMinutes(-ReminderMinutesBefore) && now < startUtc)
-                {
-                    t.ReminderSent = true;
-                    await db.SaveChangesAsync(ct);
-
-                    var participants = await db.TournamentParticipants
-                        .Where(p => p.TournamentId == t.Id)
-                        .ToListAsync(ct);
-
-                    foreach (var p in participants)
+                    if (!t.ScheduledStartAtUtc.HasValue)
                     {
-                        var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == p.UserId, ct);
-                        if (user != null && !user.IsVirtualBot)
-                        {
-                            _ = _fcmPush.SendToUserAsync(
-                                p.UserId,
-                                "⏰ Torneo El Pericón en 15 minutos",
-                                $"Tu torneo arranca a las 8:00 PM VET ({participants.Count}/{t.MaxParticipants} inscritos). ¡Entra ya para asegurar tu mesa!",
-                                "TOURNAMENT_REMINDER",
-                                "/desk",
-                                t.Id
-                            );
-                        }
+                        t.ScheduledStartAtUtc = GetNext8PmVzlaUtc(now);
+                        t.ReminderSent = false;
+                        await db.SaveChangesAsync(ct);
                     }
 
-                    await _hubContext.Clients.All.SendAsync("TournamentUpdated", new
+                    var startUtc = t.ScheduledStartAtUtc.Value;
+
+                    // Aviso 15 minutos antes (7:45 PM VET)
+                    if (!t.ReminderSent && now >= startUtc.AddMinutes(-ReminderMinutesBefore) && now < startUtc)
                     {
-                        tournamentId = t.Id,
-                        status = t.Status,
-                        reminder = true,
-                        message = "⏰ ¡El torneo de las 8:00 PM VET inicia en 15 minutos!"
-                    }, ct);
+                        t.ReminderSent = true;
+                        await db.SaveChangesAsync(ct);
 
-                    Console.WriteLine($"[TournamentScheduler] Aviso 15m enviado para Torneo #{t.Id} ({participants.Count} inscritos).");
+                        var participants = await db.TournamentParticipants
+                            .Where(p => p.TournamentId == t.Id)
+                            .ToListAsync(ct);
+
+                        foreach (var p in participants)
+                        {
+                            var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == p.UserId, ct);
+                            if (user != null && !user.IsVirtualBot)
+                            {
+                                _ = _fcmPush.SendToUserAsync(
+                                    p.UserId,
+                                    "⏰ Torneo El Pericón en 15 minutos",
+                                    $"Tu torneo arranca a las 8:00 PM VET ({participants.Count}/{t.MaxParticipants} inscritos). ¡Entra ya para asegurar tu mesa!",
+                                    "TOURNAMENT_REMINDER",
+                                    "/desk",
+                                    t.Id
+                                );
+                            }
+                        }
+
+                        await _hubContext.Clients.All.SendAsync("TournamentUpdated", new
+                        {
+                            tournamentId = t.Id,
+                            status = t.Status,
+                            reminder = true,
+                            message = "⏰ ¡El torneo de las 8:00 PM VET inicia en 15 minutos!"
+                        }, ct);
+
+                        Console.WriteLine($"[TournamentScheduler] Aviso 15m enviado para Torneo #{t.Id} ({participants.Count} inscritos).");
+                    }
+
+                    // Arranque automático exacto a las 8:00 PM VET
+                    if (now >= startUtc)
+                    {
+                        await LaunchTournamentAtScheduleAsync(db, t, now, ct);
+                    }
                 }
-
-                // Arranque automático exacto a las 8:00 PM VET
-                if (now >= startUtc)
+                catch (Exception ex)
                 {
-                    await LaunchTournamentAtScheduleAsync(db, t, now, ct);
+                    Console.WriteLine($"[TournamentScheduler Error Torneo #{t.Id}] {ex.Message}\n{ex.StackTrace}");
                 }
             }
 
@@ -160,6 +168,20 @@ namespace PericonAPI.Classes
             DateTime now,
             CancellationToken ct = default)
         {
+            await _startLock.WaitAsync(ct);
+            try
+            {
+            // Re-verificar estado fresco en BD para impedir doble arranque o doble reembolso entre Scheduler y Admin
+            var freshStatus = await db.Tournaments
+                .AsNoTracking()
+                .Where(x => x.Id == tournament.Id)
+                .Select(x => x.Status)
+                .FirstOrDefaultAsync(ct);
+            if (freshStatus == null || freshStatus != "Inscripciones")
+            {
+                return (true, $"El torneo #{tournament.Id} ya fue procesado (Estado: {freshStatus ?? "NoEncontrado"}).", freshStatus ?? tournament.Status);
+            }
+
             var participants = await db.TournamentParticipants
                 .Where(p => p.TournamentId == tournament.Id)
                 .OrderBy(p => p.SlotIndex)
@@ -339,6 +361,11 @@ namespace PericonAPI.Classes
             await NotifyMatchStartAsync(participants, botIds, tournament, "🔥 ¡Arrancó tu Torneo de las 8:00 PM! Tu mesa ya está abierta (3 min de gracia).", fcmPush, hubContext, ct);
 
             return (true, "¡Torneo iniciado con 4 jugadores! Semifinales en curso.", "Semifinal");
+            }
+            finally
+            {
+                _startLock.Release();
+            }
         }
 
         private async Task LaunchTournamentAtScheduleAsync(AppDbContext db, Tournament t, DateTime now, CancellationToken ct)
@@ -465,6 +492,33 @@ namespace PericonAPI.Classes
                     m.Status = "Finalizado";
                     m.UpdatedAt = now;
                     Console.WriteLine($"[TournamentScheduler W.O.] Torneo #{m.TournamentId} {m.Round}: ambos ausentes (>3m), mesa cerrada.");
+
+                    // Evitar torneos zombis bloqueando /api/tournaments/active si ya no quedan cruces activos
+                    await db.SaveChangesAsync(ct);
+                    if (m.Round == "Final")
+                    {
+                        tournament.Status = "Cancelado";
+                        tournament.FinishedAt = now;
+                    }
+                    else
+                    {
+                        var remainingActive = await db.TournamentMatches
+                            .AnyAsync(x => x.TournamentId == tournament.Id && x.Id != m.Id && x.Round == "Semifinal" && x.Status == "EnJuego", ct);
+                        var otherWinner = await db.TournamentMatches
+                            .FirstOrDefaultAsync(x => x.TournamentId == tournament.Id && x.Id != m.Id && x.Round == "Semifinal" && x.Status == "Finalizado" && x.WinnerId.HasValue, ct);
+                        if (!remainingActive && otherWinner == null)
+                        {
+                            tournament.Status = "Cancelado";
+                            tournament.FinishedAt = now;
+                        }
+                        else if (!remainingActive && otherWinner != null && otherWinner.WinnerId.HasValue)
+                        {
+                            tournament.Status = "Finalizado";
+                            tournament.WinnerUserId = otherWinner.WinnerId;
+                            tournament.WinnerUsername = otherWinner.WinnerUsername;
+                            tournament.FinishedAt = now;
+                        }
+                    }
                 }
 
                 await db.SaveChangesAsync(ct);
