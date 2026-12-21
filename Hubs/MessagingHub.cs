@@ -5871,7 +5871,7 @@ namespace PericonAPI.Hubs
 
 
 
-            int bet = isTournamentMatch ? 0 : (game.Coins > 0 ? game.Coins : 200);
+            int bet = isTournamentMatch ? 0 : (isSala ? Math.Max(100, game.Coins) : (game.Coins > 0 ? game.Coins : 200));
 
             int totalPot = bet * 2;
 
@@ -9921,7 +9921,7 @@ namespace PericonAPI.Hubs
 
 
 
-            int betPerPlayer = Math.Max(10, session.Bet);
+            int betPerPlayer = Math.Max(100, session.Bet);
 
             int totalPot = betPerPlayer * 4;
 
@@ -12170,6 +12170,51 @@ namespace PericonAPI.Hubs
 
 
 
+            bool isTourneyRoom = roomKey.StartsWith("sala-torneo-", StringComparison.OrdinalIgnoreCase);
+
+            // Blindaje de Salas Privadas 1v1: tarifa mínima obligatoria de 100 monedas (cero partidas gratis)
+            if (!isTourneyRoom && _scopeFactory != null)
+            {
+                int requiredFee = Math.Max(100, bet);
+                bool isReconnectingStarted = false;
+                lock (rooms1v1Lock)
+                {
+                    if (rooms1v1.TryGetValue(roomKey, out var existingSess) && existingSess.GameStarted)
+                    {
+                        isReconnectingStarted = existingSess.Seats.Any(s =>
+                            s.ConnectionId == callerId ||
+                            (!string.IsNullOrEmpty(userId) && s.UserId == userId));
+                    }
+                }
+
+                if (!isReconnectingStarted)
+                {
+                    try
+                    {
+                        using var scope = _scopeFactory.CreateScope();
+                        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                        int.TryParse(userId, out int parsedUid);
+                        var dbUser = parsedUid > 0
+                            ? await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == parsedUid)
+                            : await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Username.ToLower() == playerName.ToLower());
+
+                        if (dbUser != null && dbUser.Coins < requiredFee)
+                        {
+                            await Clients.Caller.SendAsync("RoomFull1v1", new
+                            {
+                                isInsufficientCoins = true,
+                                message = $"Saldo insuficiente. Crear o unirte a una sala privada cuesta {requiredFee} monedas (tienes {dbUser.Coins})."
+                            });
+                            return;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[JoinRoom1v1 Balance Check Error] {ex.Message}");
+                    }
+                }
+            }
+
             Room1v1Session session;
 
             Seat2v2? assignedSeat = null;
@@ -12194,7 +12239,7 @@ namespace PericonAPI.Hubs
 
                         RoomName = roomName ?? "sala-1v1",
 
-                        Bet = isTourney ? 0 : (bet > 0 ? bet : 10)
+                        Bet = isTourney ? 0 : Math.Max(100, bet)
 
                     };
 
@@ -12522,6 +12567,49 @@ namespace PericonAPI.Hubs
 
 
 
+            // Blindaje de Salas 2v2: tarifa mínima obligatoria de 100 monedas (cero partidas gratis)
+            int effectiveBet2v2 = Math.Max(100, bet);
+            if (_scopeFactory != null)
+            {
+                bool isReconnectingStarted2v2 = false;
+                lock (rooms2v2Lock)
+                {
+                    if (rooms2v2.TryGetValue(roomKey, out var existingSess2v2) && existingSess2v2.GameStarted)
+                    {
+                        isReconnectingStarted2v2 = existingSess2v2.Seats.Any(s =>
+                            s.ConnectionId == callerId ||
+                            (!string.IsNullOrEmpty(userId) && s.UserId == userId));
+                    }
+                }
+
+                if (!isReconnectingStarted2v2)
+                {
+                    try
+                    {
+                        using var scope = _scopeFactory.CreateScope();
+                        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                        int.TryParse(userId, out int parsedUid);
+                        var dbUser = parsedUid > 0
+                            ? await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == parsedUid)
+                            : await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Username.ToLower() == playerName.ToLower());
+
+                        if (dbUser != null && dbUser.Coins < effectiveBet2v2)
+                        {
+                            await Clients.Caller.SendAsync("RoomFull2v2", new
+                            {
+                                isInsufficientCoins = true,
+                                message = $"Saldo insuficiente. Crear o unirte a una sala 2 vs 2 cuesta {effectiveBet2v2} monedas (tienes {dbUser.Coins})."
+                            });
+                            return;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[JoinRoom2v2 Balance Check Error] {ex.Message}");
+                    }
+                }
+            }
+
             Room2v2Session session;
 
             bool isReconnecting = false;
@@ -12548,7 +12636,7 @@ namespace PericonAPI.Hubs
 
                         RoomName = roomName ?? "sala-pericon",
 
-                        Bet = bet > 0 ? bet : 100
+                        Bet = effectiveBet2v2
 
                     };
 
