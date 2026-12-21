@@ -65,7 +65,7 @@ namespace PericonAPI.Controllers
 
             var matchRecords = await _context.MatchBetRecords.ToListAsync();
             var pvpRecords = matchRecords.Where(m => !m.IsBotMatch).ToList();
-            var totalHouseCommissions = matchRecords.Sum(m => m.HouseCommission);
+            var totalHouseCommissions = pvpRecords.Sum(m => m.HouseCommission);
             var totalMatchesFinished = pvpRecords.Count;
             var totalCoinsWagered = pvpRecords.Sum(m => m.TotalPot);
 
