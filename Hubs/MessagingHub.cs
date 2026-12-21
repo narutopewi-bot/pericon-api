@@ -383,6 +383,8 @@ namespace PericonAPI.Hubs
 
             public bool IsStarting { get; set; } = false;
 
+            public bool HasPaidOut { get; set; } = false;
+
             public DateTime LastHandDealtAt { get; set; } = DateTime.MinValue;
 
             public string CurrentInitHand { get; set; } = string.Empty;
@@ -9901,6 +9903,16 @@ namespace PericonAPI.Hubs
 
             if (session == null || session.Seats.Count < 4) return;
 
+            lock (rooms2v2Lock)
+            {
+                if (session.HasPaidOut) return;
+                session.HasPaidOut = true;
+                foreach (var st in session.Seats)
+                {
+                    st.HasRecordedMatch = true;
+                }
+            }
+
 
 
             bool isSala2v2 = (session.RoomName != null && session.RoomName.StartsWith("sala-", StringComparison.OrdinalIgnoreCase))
@@ -13189,6 +13201,10 @@ namespace PericonAPI.Hubs
                 session.GameStarted = true;
 
                 session.IsStarting = false;
+
+                session.HasPaidOut = false;
+
+                foreach (var st in session.Seats) st.HasRecordedMatch = false;
 
                 session.PointsTeam1 = 0;
 

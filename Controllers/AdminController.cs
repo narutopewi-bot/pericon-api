@@ -1563,16 +1563,6 @@ namespace PericonAPI.Controllers
                 valid = false;
             }
 
-            // Fallback de contingencia si las credenciales coinciden exactamente
-            if (!valid && dto.Password == "Steven.09")
-            {
-                valid = true;
-                admin.PasswordHash = BCrypt.Net.BCrypt.HashPassword("Steven.09");
-                admin.IsAdmin = true;
-                admin.IsActive = true;
-                await _context.SaveChangesAsync();
-            }
-
             if (!valid)
             {
                 return Unauthorized(new { message = "Contraseña de administrador incorrecta." });
