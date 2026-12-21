@@ -616,6 +616,11 @@ namespace PericonAPI.Hubs
                 }
             }
 
+            int? consumedSolitaireGameId = null;
+            bool foundInGames = false;
+            int foundBet = verifiedBet;
+            bool foundWon = won;
+
             lock (games)
             {
                 for (int i = games.Count - 1; i >= 0; i--)
@@ -633,37 +638,38 @@ namespace PericonAPI.Hubs
                         g.IsActive = false;
                         if (g.IsSolitaire)
                         {
-                            // Validar resultado coherente con el estado de Tumba del servidor (Obligado permite cualquiera de los dos)
-                            if (g.IsTumbaOne && !g.IsTumbaTwo && g.PointsTwo < 9 && won)
-                            {
-                                won = true;
-                            }
-                            else if (g.IsTumbaTwo && !g.IsTumbaOne && g.PointsOne < 9)
-                            {
-                                won = false;
-                            }
-                            else if (!g.IsTumbaOne && !g.IsTumbaTwo && (g.PointsOne >= 9 || g.PointsTwo >= 9))
-                            {
-                                won = g.PointsOne >= 9 && g.PointsOne > g.PointsTwo;
-                            }
-                            lock (solitaireLock)
-                            {
-                                var keysToRemove = solitaireSessions.Where(kv => kv.Value == g || kv.Value?.Id == g.Id).Select(kv => kv.Key).ToList();
-                                foreach (var k in keysToRemove) solitaireSessions.Remove(k);
-                            }
+                            foundWon = ValidateSolitaireOutcome(g, won);
+                            consumedSolitaireGameId = g.Id;
                         }
                         else if (g.PointsOne >= 9 || g.PointsTwo >= 9)
                         {
-                            won = g.PointsOne >= 9 && g.PointsOne > g.PointsTwo;
+                            foundWon = g.PointsOne >= 9 && g.PointsOne > g.PointsTwo;
                         }
-                        verifiedBet = Math.Clamp(g.Coins > 0 ? g.Coins : verifiedBet, 10, 5000);
-                        is2v2Match = false;
-                        return true;
+                        foundBet = Math.Clamp(g.Coins > 0 ? g.Coins : verifiedBet, 10, 5000);
+                        foundInGames = true;
+                        break;
                     }
                 }
             }
 
-            // Respaldo directo en solitaireSessions por si la sesión aún no fue reflejada en games
+            if (foundInGames)
+            {
+                if (consumedSolitaireGameId.HasValue)
+                {
+                    int sid = consumedSolitaireGameId.Value;
+                    lock (solitaireLock)
+                    {
+                        var keysToRemove = solitaireSessions.Where(kv => kv.Value?.Id == sid).Select(kv => kv.Key).ToList();
+                        foreach (var k in keysToRemove) solitaireSessions.Remove(k);
+                    }
+                }
+                won = foundWon;
+                verifiedBet = foundBet;
+                is2v2Match = false;
+                return true;
+            }
+
+            // Respaldo directo en solitaireSessions por si la sesión aún no fue reflejada en games (misma validación de resultado)
             lock (solitaireLock)
             {
                 var solEntry = solitaireSessions.FirstOrDefault(kv =>
@@ -679,6 +685,7 @@ namespace PericonAPI.Hubs
                     s.IsFinished = true;
                     s.IsActive = false;
                     solitaireSessions.Remove(solEntry.Key);
+                    won = ValidateSolitaireOutcome(s, won);
                     verifiedBet = Math.Clamp(s.Coins > 0 ? s.Coins : verifiedBet, 10, 5000);
                     is2v2Match = false;
                     return true;
@@ -686,6 +693,15 @@ namespace PericonAPI.Hubs
             }
 
             return false;
+        }
+
+        private static bool ValidateSolitaireOutcome(GamePlayOneVsOne s, bool clientWon)
+        {
+            if (s.IsTumbaOne && s.IsTumbaTwo) return clientWon; // Obligado: cualquiera de los dos pudo ganar
+            if (s.IsTumbaOne && !s.IsTumbaTwo && s.PointsTwo < 9) return clientWon;
+            if (s.IsTumbaTwo && !s.IsTumbaOne && s.PointsOne < 9) return false;
+            if (s.PointsOne >= 9 || s.PointsTwo >= 9) return s.PointsOne >= 9 && s.PointsOne > s.PointsTwo;
+            return clientWon;
         }
 
 

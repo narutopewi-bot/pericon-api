@@ -517,6 +517,14 @@ namespace PericonAPI.Classes
                             tournament.WinnerUserId = otherWinner.WinnerId;
                             tournament.WinnerUsername = otherWinner.WinnerUsername;
                             tournament.FinishedAt = now;
+
+                            int prize = tournament.TotalPot - tournament.HouseCommission;
+                            if (prize <= 0) prize = (int)Math.Round(tournament.TotalPot * 0.90);
+                            var dbWinner = await db.Users.FindAsync(new object[] { otherWinner.WinnerId.Value }, ct);
+                            if (dbWinner != null && prize > 0)
+                            {
+                                dbWinner.Coins += prize;
+                            }
                         }
                     }
                 }

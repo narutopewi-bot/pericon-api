@@ -109,11 +109,23 @@ namespace PericonAPI.Controllers
             {
                 tournament = existingTournaments.FirstOrDefault(t => t.Id == tournamentId.Value);
             }
-            // Evitar que un torneo zombi (sin partidas activas/pendientes) secuestre la vista principal
-            tournament ??= existingTournaments.LastOrDefault(t =>
-                (t.Status == "Semifinal" || t.Status == "Final") &&
-                _context.TournamentMatches.Any(m => m.TournamentId == t.Id && (m.Status == "EnJuego" || m.Status == "Pendiente")))
-                ?? openRoom;
+            // Evitar que un torneo zombi (sin partidas activas/pendientes) secuestre la vista principal (una sola consulta SQL, sin N+1)
+            if (tournament == null)
+            {
+                var candidateIds = existingTournaments
+                    .Where(t => t.Status == "Semifinal" || t.Status == "Final")
+                    .Select(t => t.Id)
+                    .ToList();
+                var liveTourneyIds = candidateIds.Count > 0
+                    ? (await _context.TournamentMatches
+                        .Where(m => candidateIds.Contains(m.TournamentId) && (m.Status == "EnJuego" || m.Status == "Pendiente"))
+                        .Select(m => m.TournamentId)
+                        .Distinct()
+                        .ToListAsync()).ToHashSet()
+                    : new System.Collections.Generic.HashSet<int>();
+
+                tournament = existingTournaments.LastOrDefault(t => liveTourneyIds.Contains(t.Id)) ?? openRoom;
+            }
 
             var participants = await _context.TournamentParticipants
                 .Where(p => p.TournamentId == tournament.Id)
