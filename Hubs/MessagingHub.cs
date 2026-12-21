@@ -616,6 +616,11 @@ namespace PericonAPI.Hubs
                 }
             }
 
+            int? consumedSolitaireGameId = null;
+            bool foundInGames = false;
+            int foundBet = verifiedBet;
+            bool foundWon = won;
+
             lock (games)
             {
                 for (int i = games.Count - 1; i >= 0; i--)
@@ -626,22 +631,77 @@ namespace PericonAPI.Hubs
                     bool matchesUser = (userId > 0 && g.UserIdPOne == userId.ToString())
                                     || (!string.IsNullOrEmpty(cleanUser) && string.Equals(g.NamePOne, cleanUser, StringComparison.OrdinalIgnoreCase));
 
-                    if (matchesUser && (g.PointsOne >= 9 || g.PointsTwo >= 9 || g.IsFinished))
+                    if (matchesUser && (g.PointsOne >= 9 || g.PointsTwo >= 9 || g.IsTumbaOne || g.IsTumbaTwo || g.IsFinished))
                     {
                         g.HasPaidOut = true;
                         g.IsFinished = true;
-                        if (g.PointsOne >= 9 || g.PointsTwo >= 9)
+                        g.IsActive = false;
+                        if (g.IsSolitaire)
                         {
-                            won = g.PointsOne >= 9 && g.PointsOne > g.PointsTwo;
+                            foundWon = ValidateSolitaireOutcome(g, won);
+                            consumedSolitaireGameId = g.Id;
                         }
-                        verifiedBet = Math.Clamp(g.Coins > 0 ? g.Coins : verifiedBet, 10, 500);
-                        is2v2Match = false;
-                        return true;
+                        else if (g.PointsOne >= 9 || g.PointsTwo >= 9)
+                        {
+                            foundWon = g.PointsOne >= 9 && g.PointsOne > g.PointsTwo;
+                        }
+                        foundBet = Math.Clamp(g.Coins > 0 ? g.Coins : verifiedBet, 10, 5000);
+                        foundInGames = true;
+                        break;
                     }
                 }
             }
 
+            if (foundInGames)
+            {
+                if (consumedSolitaireGameId.HasValue)
+                {
+                    int sid = consumedSolitaireGameId.Value;
+                    lock (solitaireLock)
+                    {
+                        var keysToRemove = solitaireSessions.Where(kv => kv.Value?.Id == sid).Select(kv => kv.Key).ToList();
+                        foreach (var k in keysToRemove) solitaireSessions.Remove(k);
+                    }
+                }
+                won = foundWon;
+                verifiedBet = foundBet;
+                is2v2Match = false;
+                return true;
+            }
+
+            // Respaldo directo en solitaireSessions por si la sesión aún no fue reflejada en games (misma validación de resultado)
+            lock (solitaireLock)
+            {
+                var solEntry = solitaireSessions.FirstOrDefault(kv =>
+                    kv.Value != null && !kv.Value.HasPaidOut &&
+                    ((userId > 0 && kv.Value.UserIdPOne == userId.ToString()) ||
+                     (!string.IsNullOrEmpty(cleanUser) && string.Equals(kv.Value.NamePOne, cleanUser, StringComparison.OrdinalIgnoreCase))) &&
+                    (kv.Value.PointsOne >= 9 || kv.Value.PointsTwo >= 9 || kv.Value.IsTumbaOne || kv.Value.IsTumbaTwo || kv.Value.IsFinished));
+
+                if (solEntry.Value != null)
+                {
+                    var s = solEntry.Value;
+                    s.HasPaidOut = true;
+                    s.IsFinished = true;
+                    s.IsActive = false;
+                    solitaireSessions.Remove(solEntry.Key);
+                    won = ValidateSolitaireOutcome(s, won);
+                    verifiedBet = Math.Clamp(s.Coins > 0 ? s.Coins : verifiedBet, 10, 5000);
+                    is2v2Match = false;
+                    return true;
+                }
+            }
+
             return false;
+        }
+
+        private static bool ValidateSolitaireOutcome(GamePlayOneVsOne s, bool clientWon)
+        {
+            if (s.IsTumbaOne && s.IsTumbaTwo) return clientWon; // Obligado: cualquiera de los dos pudo ganar
+            if (s.IsTumbaOne && !s.IsTumbaTwo && s.PointsTwo < 9) return clientWon;
+            if (s.IsTumbaTwo && !s.IsTumbaOne && s.PointsOne < 9) return false;
+            if (s.PointsOne >= 9 || s.PointsTwo >= 9) return s.PointsOne >= 9 && s.PointsOne > s.PointsTwo;
+            return clientWon;
         }
 
 
@@ -7699,18 +7759,11 @@ namespace PericonAPI.Hubs
 
                     newGame.Deck.RandomCards();
 
-                    newGame.Id = newGame.GenerateSeed(games);
-
-                    newGame.ShuffleCards_1vs1();
-
-
-
                     lock (games)
-
                     {
-
+                        newGame.Id = newGame.GenerateSeed(games);
+                        newGame.ShuffleCards_1vs1();
                         games.Add(newGame);
-
                     }
 
 
@@ -9346,12 +9399,11 @@ namespace PericonAPI.Hubs
 
 
 
-                    // Caso B: Partida contra BOT donde el humano se desconectó por más de 180 segundos (3 min de gracia para reconectar)
-                    // El bot espera con calma mientras el jugador recupera su internet o reabre el teléfono.
-                    if (g.IsBotMatch && !p1Alive && g.P1DisconnectedAt.HasValue)
+                    // Caso B: Partida contra BOT donde el humano se desconectó por más de 60 segundos (gracia unificada de 60s)
+                    if (g.IsBotMatch && !g.IsSolitaire && !p1Alive && g.P1DisconnectedAt.HasValue)
                     {
                         var p1Elapsed = (now - g.P1DisconnectedAt.Value).TotalSeconds;
-                        if (p1Elapsed >= 180)
+                        if (p1Elapsed >= 60)
                         {
                             Console.WriteLine($"[GameScavenger] Partida {g.Id} contra bot abandonada por humano (desconectado {p1Elapsed:F0}s). Adjudicando victoria al Bot...");
                             await ExecuteScavengerPayout(numg, g.IdPTwo, g.IdPOne, "AbandonoContraBot");
@@ -10255,13 +10307,21 @@ namespace PericonAPI.Hubs
 
         {
 
-            await StartSolitaireInternal(userId, playerLevel);
+            await StartSolitaireInternal(userId, playerLevel, 200);
+
+        }
+
+        public async Task InitGameSolWithParamsAndBet(string? userId, string? playerLevel, int betAmount)
+
+        {
+
+            await StartSolitaireInternal(userId, playerLevel, betAmount);
 
         }
 
 
 
-        private async Task StartSolitaireInternal(string? userId, string? playerLevel)
+        private async Task StartSolitaireInternal(string? userId, string? playerLevel, int betAmount = 200)
 
         {
 
@@ -10270,6 +10330,14 @@ namespace PericonAPI.Hubs
             GamePlayOneVsOne newgame = new GamePlayOneVsOne(1);
 
             newgame.IdPOne = callerId;
+
+            newgame.IsSolitaire = true;
+
+            newgame.IsBotMatch = true;
+
+            newgame.Coins = Math.Clamp(betAmount > 0 ? betAmount : 200, 10, 5000);
+
+            newgame.LastTurnActionAt = DateTime.UtcNow;
 
             newgame.PlayerTurn = true;
 
@@ -10768,6 +10836,8 @@ namespace PericonAPI.Hubs
 
 
                 bool kindTurn = (move.order == 101);  
+
+                actual.LastTurnActionAt = DateTime.UtcNow;
 
                 GameMessage sentence = actual.SetGameMove(move.content, kindTurn);
 

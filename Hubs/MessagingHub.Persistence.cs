@@ -372,7 +372,7 @@ namespace PericonAPI.Hubs
                 var now = DateTime.UtcNow;
                 var match = games.FirstOrDefault(g =>
                 {
-                    if (g == null || !g.IsActive || g.IsFinished || g.HasPaidOut) return false;
+                    if (g == null || !g.IsActive || g.IsFinished || g.HasPaidOut || g.IsSolitaire) return false;
                     bool isP1 = (!string.IsNullOrEmpty(cleanUid) && string.Equals(g.UserIdPOne, cleanUid, StringComparison.OrdinalIgnoreCase)) ||
                                 (!string.IsNullOrEmpty(cleanName) && string.Equals(g.NamePOne?.Trim(), cleanName, StringComparison.OrdinalIgnoreCase));
                     bool isP2 = !g.IsBotMatch && (
@@ -386,10 +386,12 @@ namespace PericonAPI.Hubs
                 bool isPlayerOne = (!string.IsNullOrEmpty(cleanUid) && string.Equals(match.UserIdPOne, cleanUid, StringComparison.OrdinalIgnoreCase)) ||
                                    (!string.IsNullOrEmpty(cleanName) && string.Equals(match.NamePOne?.Trim(), cleanName, StringComparison.OrdinalIgnoreCase));
 
-                int maxGrace = match.IsBotMatch ? 180 : 60;
+                const int maxGrace = 60;
                 DateTime? discAt = isPlayerOne ? match.P1DisconnectedAt : match.P2DisconnectedAt;
-                int elapsed = discAt.HasValue ? (int)Math.Max(0, (now - discAt.Value).TotalSeconds) : 0;
-                int remaining = discAt.HasValue ? Math.Max(0, maxGrace - elapsed) : maxGrace;
+                DateTime refTime = discAt ?? match.LastTurnActionAt;
+                int elapsed = refTime != default ? (int)Math.Max(0, (now - refTime).TotalSeconds) : 0;
+                int remaining = Math.Max(0, maxGrace - elapsed);
+                if (remaining <= 0) return null;
 
                 string roomName = !string.IsNullOrWhiteSpace(match.RoomName) ? match.RoomName : $"sala-reconectar-{match.Id}";
 
