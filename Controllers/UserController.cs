@@ -289,6 +289,40 @@ namespace PericonAPI.Controllers
                 return BadRequest(new { message = "El bono diario de racha se activa tras disputar tu primera partida o después de tus primeras 24 horas de registro." });
             }
 
+            // Protección Anti-Farmeo de Racha/Ruleta del Chivo:
+            // Si el usuario ya tiene >= 200 monedas, debe haber disputado al menos 1 partida real por monedas (>= 100)
+            // desde su último cobro diario (o últimas 24h) para poder reclamar la Racha Diaria o girar la Ruleta del Chivo.
+            if (user.Coins >= 200)
+            {
+                var sinceUtc = user.LastDailyClaim ?? DateTime.UtcNow.AddHours(-24);
+                var unameLower = (user.Username ?? "").Trim().ToLower();
+
+                bool playedPaidBotMatch = await _context.BotMatchRecords.AnyAsync(m =>
+                    m.UserId == user.Id &&
+                    m.BetAmount >= 100 &&
+                    m.CreatedAt >= sinceUtc &&
+                    m.EndReason != "Rendicion");
+
+                bool playedPaidPvpMatch = !playedPaidBotMatch && !string.IsNullOrEmpty(unameLower) &&
+                    await _context.MatchBetRecords.AnyAsync(m =>
+                        !m.IsBotMatch &&
+                        m.BetPerPlayer >= 100 &&
+                        m.CreatedAt >= sinceUtc &&
+                        m.WinnerUsername != "REEMBOLSO" &&
+                        (m.PlayerOneName.ToLower() == unameLower ||
+                         m.PlayerTwoName.ToLower() == unameLower ||
+                         m.WinnerUsername.ToLower() == unameLower ||
+                         m.LoserUsername.ToLower() == unameLower));
+
+                if (!playedPaidBotMatch && !playedPaidPvpMatch)
+                {
+                    return BadRequest(new
+                    {
+                        message = "Tienes saldo disponible. Juega al menos 1 partida por monedas (Solitario o Duelo 1v1) para desbloquear tu Racha Diaria y la Ruleta del Chivo."
+                    });
+                }
+            }
+
             // Cálculo de racha: si pasaron más de 48 horas desde el último reclamo, la racha se reinicia a 1
             if (user.LastDailyClaim.HasValue && (DateTime.UtcNow - user.LastDailyClaim.Value).TotalHours > 48)
             {
