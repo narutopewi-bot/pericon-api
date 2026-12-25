@@ -805,12 +805,12 @@ namespace PericonAPI.Controllers
                     .Where(b => b.UserId == dto.UserId && b.UserWon && b.CoinsWon > 0)
                     .SumAsync(b => (int?)b.CoinsWon) ?? 0;
 
-                // Premios de Torneos oficiales ganados (Status == Finalizado)
+                // Premios de Torneos oficiales ganados (Status == Finalizado; prioriza WinnerUserId contra suplantación)
                 var tournamentGrossWon = await _context.Tournaments
                     .Where(t => t.Status == "Finalizado"
                         && t.TotalPot > t.HouseCommission
                         && ((t.WinnerUserId.HasValue && t.WinnerUserId.Value == dto.UserId)
-                            || (t.WinnerUsername != null && t.WinnerUsername.ToLower() == cleanUsernameLower)))
+                            || (!t.WinnerUserId.HasValue && t.WinnerUsername != null && t.WinnerUsername.ToLower() == cleanUsernameLower)))
                     .SumAsync(t => (int?)(t.TotalPot - t.HouseCommission)) ?? 0;
 
                 int totalVerifiedWinnings = Math.Max(0, pvpGrossWon) + Math.Max(0, botGrossWon) + Math.Max(0, tournamentGrossWon);
