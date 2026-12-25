@@ -775,6 +775,10 @@ namespace PericonAPI.Controllers
             }
 
             // REGLA FINANCIERA 6: Candado de Coherencia Deportiva y Auditoría Matemática
+            // (Complementa la Regla 1 GetRetirableCoins(): suma depósitos aprobados + ganancias verificadas
+            //  en PvP real, Solitario vs Bot y Torneos finalizados, excluyendo salas privadas [SALA 100%]
+            //  y reembolsos, y sin permitir que pérdidas históricas anteriores a una nueva recarga borren
+            //  ganancias reales posteriores.)
             if (!user.IsAdmin && user.Username.ToLower() != "guardian")
             {
                 var totalApprovedDeposits = await _context.PaymentRecharges
@@ -785,27 +789,38 @@ namespace PericonAPI.Controllers
                     .Where(w => w.UserId == dto.UserId && w.Status == "PAGADO")
                     .SumAsync(w => (int?)w.CoinsAmount) ?? 0;
 
-                var cleanUsernameLower = user.Username.ToLowerInvariant();
-                var pvpWon = await _context.MatchBetRecords
-                    .Where(m => !m.IsBotMatch && m.WinnerUsername.ToLower() == cleanUsernameLower)
+                var cleanUsernameLower = (user.Username ?? "").Trim().ToLowerInvariant();
+
+                // Ganancias netas en partidas PvP reales ganadas (excluye bots, reembolsos y salas privadas 100% casa)
+                var pvpGrossWon = await _context.MatchBetRecords
+                    .Where(m => !m.IsBotMatch
+                        && m.WinnerUsername != "REEMBOLSO"
+                        && m.WinnerUsername.ToLower() == cleanUsernameLower
+                        && m.WinnerPrize > m.BetPerPlayer
+                        && (m.EndReason == null || !m.EndReason.Contains("[SALA 100%]")))
                     .SumAsync(m => (int?)(m.WinnerPrize - m.BetPerPlayer)) ?? 0;
 
-                var pvpLost = await _context.MatchBetRecords
-                    .Where(m => !m.IsBotMatch && m.LoserUsername.ToLower() == cleanUsernameLower)
-                    .SumAsync(m => (int?)m.BetPerPlayer) ?? 0;
+                // Ganancias verificadas en Solitario vs Bot
+                var botGrossWon = await _context.BotMatchRecords
+                    .Where(b => b.UserId == dto.UserId && b.UserWon && b.CoinsWon > 0)
+                    .SumAsync(b => (int?)b.CoinsWon) ?? 0;
 
-                var botNet = await _context.BotMatchRecords
-                    .Where(b => b.UserId == dto.UserId)
-                    .SumAsync(b => (int?)(b.CoinsWon - b.CoinsLost)) ?? 0;
+                // Premios de Torneos oficiales ganados (Status == Finalizado; prioriza WinnerUserId contra suplantación)
+                var tournamentGrossWon = await _context.Tournaments
+                    .Where(t => t.Status == "Finalizado"
+                        && t.TotalPot > t.HouseCommission
+                        && ((t.WinnerUserId.HasValue && t.WinnerUserId.Value == dto.UserId)
+                            || (!t.WinnerUserId.HasValue && t.WinnerUsername != null && t.WinnerUsername.ToLower() == cleanUsernameLower)))
+                    .SumAsync(t => (int?)(t.TotalPot - t.HouseCommission)) ?? 0;
 
-                int netGameWinnings = (pvpWon - pvpLost) + botNet;
-                int maxAuditedRetirable = totalApprovedDeposits + Math.Max(0, netGameWinnings) - totalPaidWithdrawals;
+                int totalVerifiedWinnings = Math.Max(0, pvpGrossWon) + Math.Max(0, botGrossWon) + Math.Max(0, tournamentGrossWon);
+                int maxAuditedRetirable = totalApprovedDeposits + totalVerifiedWinnings - totalPaidWithdrawals;
 
                 if (dto.CoinsAmount > maxAuditedRetirable)
                 {
                     return BadRequest(new
                     {
-                        message = $"⚠️ ALERTA DE COHERENCIA DEPORTIVA: El monto solicitado ({dto.CoinsAmount:N0} Bs.) supera tus fondos justificados por partidas y depósitos ({Math.Max(0, maxAuditedRetirable):N0} Bs.). No se permite retirar saldo que no provenga de victorias verificadas o depósitos aprobados."
+                        message = $"⚠️ ALERTA DE COHERENCIA DEPORTIVA: El monto solicitado ({dto.CoinsAmount:N0} Bs.) supera tus fondos justificados por depósitos y victorias verificadas ({Math.Max(0, maxAuditedRetirable):N0} Bs.). No se permite retirar saldo que no provenga de victorias verificadas o depósitos aprobados."
                     });
                 }
             }
