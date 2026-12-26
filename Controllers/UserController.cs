@@ -95,6 +95,7 @@ namespace PericonAPI.Controllers
                 coins = user.Coins,
                 bonusCoins = user.BonusCoins,
                 retirableCoins = user.GetRetirableCoins(),
+                tournamentTickets = user.TournamentTickets,
                 wins = user.Wins,
                 losses = user.Losses,
                 totalMatches,
@@ -255,6 +256,7 @@ namespace PericonAPI.Controllers
                 coins = user.Coins,
                 bonusCoins = user.BonusCoins,
                 retirableCoins = user.GetRetirableCoins(),
+                tournamentTickets = user.TournamentTickets,
                 wins = user.Wins,
                 losses = user.Losses,
                 totalMatches,
@@ -665,6 +667,12 @@ namespace PericonAPI.Controllers
                         var winner = yesterdayWinners[i];
                         int prize = prizes[i];
                         winner.Coins += prize; // Acreditar monedas reales
+
+                        // Premio especial: 2do lugar del ranking diario recibe 1 Ticket Gratis para el Torneo
+                        if (i == 1)
+                        {
+                            winner.TournamentTickets += 1;
+                        }
 
                         _context.DailyLeaderboardRewards.Add(new DailyLeaderboardReward
                         {

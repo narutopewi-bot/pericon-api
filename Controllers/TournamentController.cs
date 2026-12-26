@@ -34,6 +34,7 @@ namespace PericonAPI.Controllers
             public int TournamentId { get; set; }
             public int UserId { get; set; }
             public string? Password { get; set; }
+            public bool UseTicket { get; set; } = false;
         }
 
         public class CreateTournamentDto
@@ -253,12 +254,24 @@ namespace PericonAPI.Controllers
                 return BadRequest(new { message = $"El torneo ya ha alcanzado el cupo máximo de {tournament.MaxParticipants} jugadores." });
             }
 
-            if (user.Coins < tournament.BuyInCoins)
+            bool usedTicket = false;
+            if (dto.UseTicket)
             {
-                return BadRequest(new { message = $"Saldo insuficiente. La entrada requiere {tournament.BuyInCoins} monedas y dispones de {user.Coins}." });
+                if (user.TournamentTickets <= 0)
+                {
+                    return BadRequest(new { message = "No tienes tickets de torneo disponibles en tu cuenta." });
+                }
+                user.TournamentTickets -= 1;
+                usedTicket = true;
             }
-
-            user.Coins -= tournament.BuyInCoins;
+            else
+            {
+                if (user.Coins < tournament.BuyInCoins)
+                {
+                    return BadRequest(new { message = $"Saldo insuficiente. La entrada requiere {tournament.BuyInCoins} monedas y dispones de {user.Coins}." });
+                }
+                user.Coins -= tournament.BuyInCoins;
+            }
 
             var participant = new TournamentParticipant
             {
@@ -281,6 +294,19 @@ namespace PericonAPI.Controllers
 
             await _context.SaveChangesAsync();
 
+            // Notificación push instantánea al Administrador cuando alguien se inscribe al torneo
+            if (!user.IsVirtualBot)
+            {
+                string payMethod = usedTicket ? "🎫 Ticket Gratis" : $"🪙 {tournament.BuyInCoins} monedas";
+                _ = _fcmPush.SendToAdminsAsync(
+                    $"🏆 Nuevo inscrito en Torneo ({tournament.CurrentParticipants}/{tournament.MaxParticipants})",
+                    $"{user.Username} se inscribió en {tournament.Name} usando {payMethod}.",
+                    "tournament_join",
+                    "/desk",
+                    tournament.Id
+                );
+            }
+
             int? newOpenTournamentId = null;
             if (tournament.CurrentParticipants >= tournament.MaxParticipants)
             {
@@ -290,8 +316,8 @@ namespace PericonAPI.Controllers
 
             string schedLabel = TournamentScheduler.FormatScheduledVzla(tournament.ScheduledStartAtUtc);
             string joinMsg = tournament.CurrentParticipants >= tournament.MaxParticipants
-                ? $"¡Inscripción exitosa! Cupo completo ({tournament.CurrentParticipants}/{tournament.MaxParticipants}). Inicia {schedLabel} (3 min de gracia). Se habilitó otra sala abierta para nuevos jugadores."
-                : $"¡Inscripción exitosa! Te avisaremos 15 min antes. Inicio fijo: {schedLabel}.";
+                ? $"¡Inscripción exitosa{(usedTicket ? " con tu Ticket Gratis" : "")}! Cupo completo ({tournament.CurrentParticipants}/{tournament.MaxParticipants}). Inicia {schedLabel} (3 min de gracia). Se habilitó otra sala abierta para nuevos jugadores."
+                : $"¡Inscripción exitosa{(usedTicket ? " con tu Ticket Gratis" : "")}! Te avisaremos 15 min antes. Inicio fijo: {schedLabel}.";
 
             return Ok(new
             {
@@ -301,7 +327,9 @@ namespace PericonAPI.Controllers
                 status = tournament.Status,
                 scheduledStartVzla = schedLabel,
                 newOpenTournamentId,
-                userCoins = user.Coins
+                userCoins = user.Coins,
+                tournamentTickets = user.TournamentTickets,
+                usedTicket
             });
         }
 
