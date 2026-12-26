@@ -117,4 +117,34 @@ namespace PericonAPI.Models
 
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     }
+
+    public class TournamentTicketInvite
+    {
+        [Key]
+        public int Id { get; set; }
+
+        public int UserId { get; set; }
+
+        [Required]
+        [MaxLength(50)]
+        public string Username { get; set; } = string.Empty;
+
+        public int? TournamentId { get; set; }
+
+        [MaxLength(100)]
+        public string TournamentName { get; set; } = "Torneo Diario (8:00 PM)";
+
+        [Required]
+        [MaxLength(20)]
+        public string Status { get; set; } = "Pendiente"; // Pendiente, Aceptado, Rechazado, Vencido
+
+        [MaxLength(120)]
+        public string Reason { get; set; } = "Invitación para jugar HOY";
+
+        public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+
+        public DateTime ExpiresAtUtc { get; set; }
+
+        public DateTime? RespondedAtUtc { get; set; }
+    }
 }

@@ -1287,27 +1287,92 @@ namespace PericonAPI.Controllers
                 return NotFound(new { message = "Usuario no encontrado." });
             }
 
-            int amount = Math.Clamp(dto?.Amount ?? 1, 1, 10);
-            user.TournamentTickets += amount;
+            // Buscar torneo abierto actual (solo válido para jugar HOY a las 8:00 PM VET)
+            var openTournament = await _context.Tournaments
+                .Where(t => t.Status == "Inscripciones" && t.CurrentParticipants < t.MaxParticipants)
+                .OrderByDescending(t => t.Id)
+                .FirstOrDefaultAsync();
+
+            var expiresAtUtc = openTournament?.ScheduledStartAtUtc ?? TournamentScheduler.GetNext8PmVzlaUtc();
+            string expiresLabel = TournamentScheduler.FormatScheduledVzla(expiresAtUtc);
+            string tourneyName = openTournament?.Name ?? "Torneo Diario El Pericón (8:00 PM)";
+
+            // Marcar invitaciones pendientes anteriores de este usuario como vencidas para no duplicar
+            var oldPending = await _context.TournamentTicketInvites
+                .Where(i => i.UserId == user.Id && i.Status == "Pendiente")
+                .ToListAsync();
+            foreach (var old in oldPending)
+            {
+                old.Status = "Vencido";
+                old.RespondedAtUtc = DateTime.UtcNow;
+            }
+
+            var invite = new TournamentTicketInvite
+            {
+                UserId = user.Id,
+                Username = user.Username,
+                TournamentId = openTournament?.Id,
+                TournamentName = tourneyName,
+                Status = "Pendiente",
+                Reason = string.IsNullOrWhiteSpace(dto?.Reason) ? "Invitación directa para jugar HOY" : dto!.Reason!.Trim(),
+                CreatedAtUtc = DateTime.UtcNow,
+                ExpiresAtUtc = expiresAtUtc
+            };
+            _context.TournamentTicketInvites.Add(invite);
             await _context.SaveChangesAsync();
+
+            // Buscar teléfono del usuario (User.PhoneNumber o último retiro)
+            string rawPhone = !string.IsNullOrWhiteSpace(user.PhoneNumber) ? user.PhoneNumber.Trim() : "";
+            if (string.IsNullOrWhiteSpace(rawPhone))
+            {
+                rawPhone = await _context.PaymentWithdrawals
+                    .Where(w => w.UserId == user.Id && !string.IsNullOrEmpty(w.PhoneNumber))
+                    .OrderByDescending(w => w.Id)
+                    .Select(w => w.PhoneNumber)
+                    .FirstOrDefaultAsync() ?? "";
+            }
+            string cleanDigits = System.Text.RegularExpressions.Regex.Replace(rawPhone, @"[^\d]", "");
+            if (cleanDigits.StartsWith("0") && cleanDigits.Length == 11)
+            {
+                cleanDigits = "58" + cleanDigits.Substring(1);
+            }
+            else if (cleanDigits.Length == 10 && !cleanDigits.StartsWith("58"))
+            {
+                cleanDigits = "58" + cleanDigits;
+            }
+
+            string suggestedMessage =
+                $"🏆 ¡Hola {user.Username}! Te envié una *ENTRADA GRATIS* para jugar el *{tourneyName}* ({expiresLabel}) en El Pericón.\n\n" +
+                $"⚠️ *Importante:* Esta entrada es válida *SOLO para jugar HOY*. Debes entrar a https://pericon.lat/desk, abrir *Torneo 4P* y pulsar *Aceptar* (o *Rechazar*) antes de las 8:00 PM para que quede activa.\n\n" +
+                $"¡Te esperamos en la mesa! 🎴";
+
+            string waUrl = !string.IsNullOrWhiteSpace(cleanDigits)
+                ? $"https://api.whatsapp.com/send?phone={cleanDigits}&text={Uri.EscapeDataString(suggestedMessage)}"
+                : "";
 
             _ = _fcmPush.SendToUserAsync(
                 user.Id,
-                "🎫 ¡Recibiste una entrada gratis al Torneo!",
-                $"El administrador te regaló {amount} ticket{(amount > 1 ? "s" : "")} para entrar gratis al Torneo Diario de las 8:00 PM. ¡Inscríbete ahora!",
-                "tournament_ticket",
+                "🎫 ¡Tienes una invitación al Torneo de HOY!",
+                $"Entra a Torneo 4P para ACEPTAR o RECHAZAR tu entrada gratis ({expiresLabel}). Solo válida para hoy.",
+                "tournament_ticket_invite",
                 "/desk",
-                user.Id
+                invite.Id
             );
 
-            Console.WriteLine($"[AdminGrantTicket] +{amount} ticket(s) a {user.Username} (ID {user.Id}). Total tickets: {user.TournamentTickets}. Motivo: {dto?.Reason ?? "Obsequio Admin"}");
+            Console.WriteLine($"[AdminGrantTicketInvite] Invite #{invite.Id} creada para {user.Username} (ID {user.Id}). Vence: {expiresLabel}.");
 
             return Ok(new
             {
                 id = user.Id,
+                inviteId = invite.Id,
                 username = user.Username,
                 tournamentTickets = user.TournamentTickets,
-                message = $"Se regaló con éxito {amount} entrada{(amount > 1 ? "s" : "")} de torneo a {user.Username}. Ahora tiene {user.TournamentTickets} ticket{(user.TournamentTickets != 1 ? "s" : "")}."
+                phoneNumber = rawPhone,
+                cleanPhone = cleanDigits,
+                expiresAtVzla = expiresLabel,
+                suggestedMessage,
+                waUrl,
+                message = $"Invitación enviada a {user.Username} para el torneo de HOY ({expiresLabel}). Debe entrar a aprobarla o rechazarla antes del inicio."
             });
         }
 

@@ -23,6 +23,7 @@ namespace PericonAPI.Data
         public DbSet<Tournament> Tournaments { get; set; }
         public DbSet<TournamentParticipant> TournamentParticipants { get; set; }
         public DbSet<TournamentMatch> TournamentMatches { get; set; }
+        public DbSet<TournamentTicketInvite> TournamentTicketInvites { get; set; }
         public DbSet<ReferralRecord> ReferralRecords { get; set; }
         public DbSet<EmailVerificationCode> EmailVerificationCodes { get; set; }
         public DbSet<DailyLeaderboardReward> DailyLeaderboardRewards { get; set; }
