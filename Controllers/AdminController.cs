@@ -1221,6 +1221,7 @@ namespace PericonAPI.Controllers
                     email = u.Email,
                     phoneNumber = phone,
                     coins = u.Coins,
+                    tournamentTickets = u.TournamentTickets,
                     wins = u.Wins,
                     losses = u.Losses,
                     totalMatches = total,
@@ -1268,6 +1269,45 @@ namespace PericonAPI.Controllers
                 message = diff >= 0
                     ? $"Se acreditaron con éxito {diff} monedas a {user.Username}. Saldo actual: {user.Coins} monedas."
                     : $"Se dedujeron con éxito {Math.Abs(diff)} monedas a {user.Username}. Saldo actual: {user.Coins} monedas."
+            });
+        }
+
+        public class GrantTicketDto
+        {
+            public int Amount { get; set; } = 1;
+            public string? Reason { get; set; }
+        }
+
+        [HttpPost("user/{id}/grant-tournament-ticket")]
+        public async Task<IActionResult> GrantTournamentTicket(int id, [FromBody] GrantTicketDto? dto)
+        {
+            var user = await _context.Users.FindAsync(id);
+            if (user == null)
+            {
+                return NotFound(new { message = "Usuario no encontrado." });
+            }
+
+            int amount = Math.Clamp(dto?.Amount ?? 1, 1, 10);
+            user.TournamentTickets += amount;
+            await _context.SaveChangesAsync();
+
+            _ = _fcmPush.SendToUserAsync(
+                user.Id,
+                "🎫 ¡Recibiste una entrada gratis al Torneo!",
+                $"El administrador te regaló {amount} ticket{(amount > 1 ? "s" : "")} para entrar gratis al Torneo Diario de las 8:00 PM. ¡Inscríbete ahora!",
+                "tournament_ticket",
+                "/desk",
+                user.Id
+            );
+
+            Console.WriteLine($"[AdminGrantTicket] +{amount} ticket(s) a {user.Username} (ID {user.Id}). Total tickets: {user.TournamentTickets}. Motivo: {dto?.Reason ?? "Obsequio Admin"}");
+
+            return Ok(new
+            {
+                id = user.Id,
+                username = user.Username,
+                tournamentTickets = user.TournamentTickets,
+                message = $"Se regaló con éxito {amount} entrada{(amount > 1 ? "s" : "")} de torneo a {user.Username}. Ahora tiene {user.TournamentTickets} ticket{(user.TournamentTickets != 1 ? "s" : "")}."
             });
         }
 
@@ -2781,6 +2821,7 @@ namespace PericonAPI.Controllers
                     username = u.Username,
                     phoneNumber = u.PhoneNumber,
                     coins = u.Coins,
+                    tournamentTickets = u.TournamentTickets,
                     bonusCoins = u.BonusCoins,
                     wins = u.Wins > 0 
                         ? u.Wins 

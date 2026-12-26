@@ -350,6 +350,7 @@ using (var scope = app.Services.CreateScope())
         try
         {
             db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Users"" ADD COLUMN IF NOT EXISTS ""BonusCoins"" INTEGER NOT NULL DEFAULT 0;");
+            db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Users"" ADD COLUMN IF NOT EXISTS ""TournamentTickets"" INTEGER NOT NULL DEFAULT 0;");
             db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Users"" ADD COLUMN IF NOT EXISTS ""IsVirtualBot"" BOOLEAN NOT NULL DEFAULT FALSE;");
             db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Users"" ADD COLUMN IF NOT EXISTS ""BotDifficulty"" VARCHAR(20) NOT NULL DEFAULT 'facil';");
             db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Users"" ADD COLUMN IF NOT EXISTS ""DailyWins"" INTEGER NOT NULL DEFAULT 0;");

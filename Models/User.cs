@@ -21,6 +21,7 @@ namespace PericonAPI.Models
 
         public int Coins { get; set; } = 200;
         public int BonusCoins { get; set; } = 200;
+        public int TournamentTickets { get; set; } = 0;
 
         public int GetRetirableCoins() => Math.Max(0, Coins - BonusCoins);
 
