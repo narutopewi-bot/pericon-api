@@ -80,6 +80,176 @@ namespace PericonAPI.Controllers
             return newRoom;
         }
 
+        public class RespondInviteDto
+        {
+            public int InviteId { get; set; }
+            public int UserId { get; set; }
+            public bool Accept { get; set; }
+        }
+
+        [HttpGet("my-pending-invite")]
+        public async Task<IActionResult> GetMyPendingInvite([FromQuery] int userId)
+        {
+            if (userId <= 0) return Ok(new { hasInvite = false });
+
+            var nowUtc = DateTime.UtcNow;
+            var invite = await _context.TournamentTicketInvites
+                .Where(i => i.UserId == userId && i.Status == "Pendiente")
+                .OrderByDescending(i => i.Id)
+                .FirstOrDefaultAsync();
+
+            if (invite == null) return Ok(new { hasInvite = false });
+
+            if (nowUtc >= invite.ExpiresAtUtc)
+            {
+                invite.Status = "Vencido";
+                invite.RespondedAtUtc = nowUtc;
+                await _context.SaveChangesAsync();
+                return Ok(new { hasInvite = false, expired = true });
+            }
+
+            return Ok(new
+            {
+                hasInvite = true,
+                invite = new
+                {
+                    id = invite.Id,
+                    tournamentId = invite.TournamentId,
+                    tournamentName = invite.TournamentName,
+                    reason = invite.Reason,
+                    expiresAtUtc = invite.ExpiresAtUtc,
+                    expiresAtVzla = TournamentScheduler.FormatScheduledVzla(invite.ExpiresAtUtc)
+                }
+            });
+        }
+
+        [HttpPost("respond-invite")]
+        public async Task<IActionResult> RespondInvite([FromBody] RespondInviteDto dto)
+        {
+            if (dto == null || dto.InviteId <= 0 || dto.UserId <= 0)
+            {
+                return BadRequest(new { message = "Datos de invitación inválidos." });
+            }
+
+            var invite = await _context.TournamentTicketInvites.FindAsync(dto.InviteId);
+            if (invite == null || invite.UserId != dto.UserId)
+            {
+                return NotFound(new { message = "Invitación no encontrada." });
+            }
+
+            if (invite.Status != "Pendiente")
+            {
+                return BadRequest(new { message = $"Esta invitación ya fue procesada ({invite.Status})." });
+            }
+
+            var nowUtc = DateTime.UtcNow;
+            if (nowUtc >= invite.ExpiresAtUtc)
+            {
+                invite.Status = "Vencido";
+                invite.RespondedAtUtc = nowUtc;
+                await _context.SaveChangesAsync();
+                return BadRequest(new { message = "Esta invitación ya venció (era válida solo para el torneo de hoy)." });
+            }
+
+            var user = await _context.Users.FindAsync(dto.UserId);
+            if (user == null)
+            {
+                return NotFound(new { message = "Usuario no encontrado." });
+            }
+
+            if (!dto.Accept)
+            {
+                invite.Status = "Rechazado";
+                invite.RespondedAtUtc = nowUtc;
+                await _context.SaveChangesAsync();
+
+                _ = _fcmPush.SendToAdminsAsync(
+                    $"❌ Invitación rechazada ({user.Username})",
+                    $"{user.Username} rechazó la entrada gratis para {invite.TournamentName}.",
+                    "tournament_invite_rejected",
+                    "/admin",
+                    invite.Id
+                );
+
+                return Ok(new
+                {
+                    accepted = false,
+                    message = "Has rechazado la invitación al torneo de hoy."
+                });
+            }
+
+            // Aceptada: inscribir inmediatamente en una sala abierta de HOY sin cobrar monedas
+            var tournament = await EnsureOpenTournamentRoomAsync();
+            var alreadyIn = await _context.TournamentParticipants
+                .AnyAsync(p => p.TournamentId == tournament.Id && p.UserId == user.Id);
+            if (alreadyIn)
+            {
+                invite.Status = "Aceptado";
+                invite.RespondedAtUtc = nowUtc;
+                await _context.SaveChangesAsync();
+                return Ok(new
+                {
+                    accepted = true,
+                    tournamentId = tournament.Id,
+                    message = "Ya estás inscrito en el torneo de hoy."
+                });
+            }
+
+            var currentCount = await _context.TournamentParticipants
+                .CountAsync(p => p.TournamentId == tournament.Id);
+
+            if (currentCount >= tournament.MaxParticipants)
+            {
+                tournament = await EnsureOpenTournamentRoomAsync(tournament);
+                currentCount = 0;
+            }
+
+            var participant = new TournamentParticipant
+            {
+                TournamentId = tournament.Id,
+                UserId = user.Id,
+                Username = user.Username,
+                AvatarUrl = user.AvatarUrl ?? "/avatar.png",
+                SlotIndex = currentCount,
+                JoinedAt = nowUtc
+            };
+
+            _context.TournamentParticipants.Add(participant);
+            tournament.CurrentParticipants = currentCount + 1;
+            tournament.TotalPot = tournament.CurrentParticipants * tournament.BuyInCoins;
+            tournament.HouseCommission = (int)Math.Round(tournament.TotalPot * 0.10);
+            if (!tournament.ScheduledStartAtUtc.HasValue)
+            {
+                tournament.ScheduledStartAtUtc = TournamentScheduler.GetNext8PmVzlaUtc();
+            }
+
+            invite.Status = "Aceptado";
+            invite.TournamentId = tournament.Id;
+            invite.RespondedAtUtc = nowUtc;
+            await _context.SaveChangesAsync();
+
+            if (tournament.CurrentParticipants >= tournament.MaxParticipants)
+            {
+                await EnsureOpenTournamentRoomAsync(tournament);
+            }
+
+            _ = _fcmPush.SendToAdminsAsync(
+                $"✅ Invitación ACEPTADA ({tournament.CurrentParticipants}/{tournament.MaxParticipants})",
+                $"{user.Username} aceptó su entrada gratis y ya quedó inscrito en {tournament.Name}.",
+                "tournament_join",
+                "/desk",
+                tournament.Id
+            );
+
+            string schedLabel = TournamentScheduler.FormatScheduledVzla(tournament.ScheduledStartAtUtc);
+            return Ok(new
+            {
+                accepted = true,
+                tournamentId = tournament.Id,
+                message = $"¡Listo! Aceptaste tu entrada gratis y ya estás inscrito en {tournament.Name} ({schedLabel})."
+            });
+        }
+
         [HttpGet("active")]
         public async Task<IActionResult> GetActiveTournament([FromQuery] int? tournamentId = null)
         {

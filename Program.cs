@@ -544,6 +544,24 @@ using (var scope = app.Services.CreateScope())
             try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Tournaments"" ADD COLUMN IF NOT EXISTS ""ScheduledStartAtUtc"" TIMESTAMP WITH TIME ZONE NULL;"); } catch { }
             try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""Tournaments"" ADD COLUMN IF NOT EXISTS ""ReminderSent"" BOOLEAN NOT NULL DEFAULT FALSE;"); } catch { }
             try { db.Database.ExecuteSqlRaw(@"ALTER TABLE ""TournamentMatches"" ADD COLUMN IF NOT EXISTS ""MatchOpenedAtUtc"" TIMESTAMP WITH TIME ZONE NULL;"); } catch { }
+            try
+            {
+                db.Database.ExecuteSqlRaw(@"
+                    CREATE TABLE IF NOT EXISTS ""TournamentTicketInvites"" (
+                        ""Id"" SERIAL PRIMARY KEY,
+                        ""UserId"" INTEGER NOT NULL,
+                        ""Username"" VARCHAR(50) NOT NULL DEFAULT '',
+                        ""TournamentId"" INTEGER NULL,
+                        ""TournamentName"" VARCHAR(100) NOT NULL DEFAULT 'Torneo Diario (8:00 PM)',
+                        ""Status"" VARCHAR(20) NOT NULL DEFAULT 'Pendiente',
+                        ""Reason"" VARCHAR(120) NOT NULL DEFAULT 'Invitación para jugar HOY',
+                        ""CreatedAtUtc"" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                        ""ExpiresAtUtc"" TIMESTAMP WITH TIME ZONE NOT NULL,
+                        ""RespondedAtUtc"" TIMESTAMP WITH TIME ZONE NULL
+                    );
+                ");
+            }
+            catch { }
         }
     }
     catch (Exception ex)
