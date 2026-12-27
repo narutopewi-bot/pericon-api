@@ -708,6 +708,61 @@ namespace PericonAPI.Hubs
 
 
 
+        public static object? GetLiveTournamentMatchSnapshot(int gameId)
+        {
+            if (gameId <= 0) return null;
+            lock (games)
+            {
+                var g = games.FirstOrDefault(x => x.Id == gameId);
+                if (g == null) return null;
+
+                int leadCardId = -1;
+                if (g.CurrentLeadMove != null && !string.IsNullOrWhiteSpace(g.CurrentLeadMove.content))
+                {
+                    var parts = g.CurrentLeadMove.content.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length > 2 && int.TryParse(parts[2], out int parsed))
+                    {
+                        leadCardId = parsed;
+                    }
+                }
+
+                bool isObligado = (g.IsTumbaOne || g.PointsOne >= 9) && (g.IsTumbaTwo || g.PointsTwo >= 9);
+                string winnerName = "";
+                if (g.IsFinished)
+                {
+                    if (g.PointsOne > g.PointsTwo) winnerName = g.NamePOne;
+                    else if (g.PointsTwo > g.PointsOne) winnerName = g.NamePTwo;
+                }
+
+                return new
+                {
+                    isLive = g.IsActive && !g.IsFinished,
+                    gameId = g.Id,
+                    playerOneName = g.NamePOne,
+                    playerTwoName = g.NamePTwo,
+                    pointsOne = g.PointsOne,
+                    pointsTwo = g.PointsTwo,
+                    roundOne = g.RoundOne,
+                    roundTwo = g.RoundTwo,
+                    handCount = g.HandCount,
+                    currentStake = g.CurrentStake > 0 ? g.CurrentStake : 1,
+                    lifeCardId = g.Life?.Id ?? -1,
+                    leadCardId = leadCardId,
+                    leadPlayer = g.LeadPlayer,
+                    isPlayerOneTurn = g.PlayerTurn,
+                    isTumbaOne = g.IsTumbaOne,
+                    isTumbaTwo = g.IsTumbaTwo,
+                    isObligado = isObligado,
+                    cardsOneCount = g.CardsOne?.Count ?? 0,
+                    cardsTwoCount = g.CardsTwo?.Count ?? 0,
+                    isFinished = g.IsFinished,
+                    winnerName = winnerName,
+                    isBotMatch = g.IsBotMatch,
+                    lastTurnActionAtUtc = g.LastTurnActionAt.ToString("o")
+                };
+            }
+        }
+
         public static object GetLiveActivityStatus()
 
         {
