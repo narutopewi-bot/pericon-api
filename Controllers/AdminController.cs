@@ -2181,6 +2181,224 @@ namespace PericonAPI.Controllers
             return Ok(Hubs.MessagingHub.GetLiveActivityStatus());
         }
 
+        [HttpGet("tournaments/report")]
+        public async Task<IActionResult> GetTournamentsReport()
+        {
+            var tournaments = await _context.Tournaments
+                .AsNoTracking()
+                .OrderByDescending(t => t.CreatedAt)
+                .ToListAsync();
+
+            var participants = await _context.TournamentParticipants
+                .AsNoTracking()
+                .OrderBy(tp => tp.TournamentId)
+                .ThenBy(tp => tp.SlotIndex)
+                .ToListAsync();
+
+            var matches = await _context.TournamentMatches
+                .AsNoTracking()
+                .OrderBy(m => m.TournamentId)
+                .ThenBy(m => m.Round == "Cuartos" ? 0 : m.Round == "Semifinal" ? 1 : 2)
+                .ThenBy(m => m.MatchIndex)
+                .ToListAsync();
+
+            var participantsByTournament = participants
+                .GroupBy(tp => tp.TournamentId)
+                .ToDictionary(g => g.Key, g => g.ToList());
+
+            var matchesByTournament = matches
+                .GroupBy(m => m.TournamentId)
+                .ToDictionary(g => g.Key, g => g.ToList());
+
+            // Estadísticas agregadas por jugador (Ranking de Campeones)
+            var statsByUser = new Dictionary<int, (int UserId, string Username, int Wins, int RunnerUps, int Played, int TotalPrizes, DateTime? LastTitleAt)>();
+
+            void EnsurePlayer(int uid, string uname)
+            {
+                if (uid <= 0) return;
+                if (!statsByUser.ContainsKey(uid))
+                {
+                    statsByUser[uid] = (uid, string.IsNullOrWhiteSpace(uname) ? $"Usuario #{uid}" : uname, 0, 0, 0, 0, null);
+                }
+            }
+
+            foreach (var tp in participants)
+            {
+                EnsurePlayer(tp.UserId, tp.Username);
+                var s = statsByUser[tp.UserId];
+                s.Played++;
+                if (!string.IsNullOrWhiteSpace(tp.Username)) s.Username = tp.Username;
+                statsByUser[tp.UserId] = s;
+            }
+
+            foreach (var t in tournaments.Where(t => t.Status == "Finalizado"))
+            {
+                int netPrize = Math.Max(0, t.TotalPot - t.HouseCommission);
+                if (t.WinnerUserId.HasValue && t.WinnerUserId.Value > 0)
+                {
+                    EnsurePlayer(t.WinnerUserId.Value, t.WinnerUsername ?? $"Usuario #{t.WinnerUserId.Value}");
+                    var s = statsByUser[t.WinnerUserId.Value];
+                    s.Wins++;
+                    s.TotalPrizes += netPrize;
+                    var titleDate = t.FinishedAt ?? t.CreatedAt;
+                    if (!s.LastTitleAt.HasValue || titleDate > s.LastTitleAt.Value)
+                        s.LastTitleAt = titleDate;
+                    if (!string.IsNullOrWhiteSpace(t.WinnerUsername)) s.Username = t.WinnerUsername;
+                    statsByUser[t.WinnerUserId.Value] = s;
+                }
+                if (t.RunnerUpUserId.HasValue && t.RunnerUpUserId.Value > 0)
+                {
+                    EnsurePlayer(t.RunnerUpUserId.Value, t.RunnerUpUsername ?? $"Usuario #{t.RunnerUpUserId.Value}");
+                    var s = statsByUser[t.RunnerUpUserId.Value];
+                    s.RunnerUps++;
+                    if (!string.IsNullOrWhiteSpace(t.RunnerUpUsername)) s.Username = t.RunnerUpUsername;
+                    statsByUser[t.RunnerUpUserId.Value] = s;
+                }
+            }
+
+            var championsRanking = statsByUser.Values
+                .OrderByDescending(s => s.Wins)
+                .ThenByDescending(s => s.RunnerUps)
+                .ThenByDescending(s => s.TotalPrizes)
+                .ThenByDescending(s => s.Played)
+                .Select(s => new
+                {
+                    userId = s.UserId,
+                    username = s.Username,
+                    winsCount = s.Wins,
+                    runnerUpCount = s.RunnerUps,
+                    tournamentsPlayed = s.Played,
+                    winRate = s.Played > 0 ? Math.Round((double)s.Wins * 100.0 / s.Played, 1) : 0.0,
+                    totalPrizesWon = s.TotalPrizes,
+                    lastTitleAt = s.LastTitleAt.HasValue ? s.LastTitleAt.Value.ToString("yyyy-MM-dd HH:mm") : null
+                })
+                .ToList();
+
+            var activeLiveMatches = new List<object>();
+            var history = tournaments.Select(t =>
+            {
+                var tParts = participantsByTournament.TryGetValue(t.Id, out var pl) ? pl : new List<TournamentParticipant>();
+                var tMatches = matchesByTournament.TryGetValue(t.Id, out var ml) ? ml : new List<TournamentMatch>();
+
+                foreach (var m in tMatches.Where(x => x.Status == "EnJuego" && x.GameId.HasValue && x.GameId.Value > 0))
+                {
+                    var liveState = Hubs.MessagingHub.GetLiveTournamentMatchSnapshot(m.GameId!.Value);
+                    activeLiveMatches.Add(new
+                    {
+                        matchId = m.Id,
+                        tournamentId = t.Id,
+                        tournamentName = t.Name,
+                        round = m.Round,
+                        matchIndex = m.MatchIndex,
+                        gameId = m.GameId.Value,
+                        playerOneUsername = m.PlayerOneUsername ?? "Por definir",
+                        playerTwoUsername = m.PlayerTwoUsername ?? "Por definir",
+                        totalPot = t.TotalPot,
+                        netPrize = Math.Max(0, t.TotalPot - t.HouseCommission),
+                        liveState = liveState
+                    });
+                }
+
+                return new
+                {
+                    id = t.Id,
+                    name = t.Name,
+                    buyInCoins = t.BuyInCoins,
+                    maxParticipants = t.MaxParticipants,
+                    currentParticipants = tParts.Count,
+                    status = t.Status,
+                    totalPot = t.TotalPot,
+                    houseCommission = t.HouseCommission,
+                    netPrize = Math.Max(0, t.TotalPot - t.HouseCommission),
+                    winnerUserId = t.WinnerUserId,
+                    winnerUsername = t.WinnerUsername,
+                    runnerUpUserId = t.RunnerUpUserId,
+                    runnerUpUsername = t.RunnerUpUsername,
+                    createdAt = t.CreatedAt.ToString("yyyy-MM-dd HH:mm"),
+                    startedAt = t.StartedAt.HasValue ? t.StartedAt.Value.ToString("yyyy-MM-dd HH:mm") : null,
+                    finishedAt = t.FinishedAt.HasValue ? t.FinishedAt.Value.ToString("yyyy-MM-dd HH:mm") : null,
+                    participants = tParts.Select(tp => new
+                    {
+                        userId = tp.UserId,
+                        username = tp.Username,
+                        slotIndex = tp.SlotIndex,
+                        isEliminated = tp.IsEliminated,
+                        eliminatedInRound = tp.EliminatedInRound,
+                        joinedAt = tp.JoinedAt.ToString("yyyy-MM-dd HH:mm")
+                    }).ToList(),
+                    matches = tMatches.Select(m => new
+                    {
+                        id = m.Id,
+                        round = m.Round,
+                        matchIndex = m.MatchIndex,
+                        playerOneId = m.PlayerOneId,
+                        playerOneUsername = m.PlayerOneUsername ?? "Por definir",
+                        playerOneScore = m.PlayerOneScore,
+                        playerTwoId = m.PlayerTwoId,
+                        playerTwoUsername = m.PlayerTwoUsername ?? "Por definir",
+                        playerTwoScore = m.PlayerTwoScore,
+                        winnerId = m.WinnerId,
+                        winnerUsername = m.WinnerUsername,
+                        status = m.Status,
+                        gameId = m.GameId
+                    }).ToList()
+                };
+            }).ToList();
+
+            var finishedList = tournaments.Where(t => t.Status == "Finalizado").ToList();
+            return Ok(new
+            {
+                summary = new
+                {
+                    totalTournaments = tournaments.Count,
+                    finishedTournaments = finishedList.Count,
+                    activeTournaments = tournaments.Count(t => t.Status == "Semifinal" || t.Status == "Final" || t.Status == "EnJuego"),
+                    inscriptionsOpen = tournaments.Count(t => t.Status == "Inscripciones"),
+                    totalPotAll = finishedList.Sum(t => t.TotalPot),
+                    totalHouseCommissions = finishedList.Sum(t => t.HouseCommission),
+                    totalPrizesPaid = finishedList.Sum(t => Math.Max(0, t.TotalPot - t.HouseCommission)),
+                    uniqueParticipants = statsByUser.Count
+                },
+                activeLiveMatches = activeLiveMatches,
+                championsRanking = championsRanking,
+                history = history
+            });
+        }
+
+        [HttpGet("tournaments/live-match/{gameId}")]
+        public async Task<IActionResult> GetTournamentLiveMatch(int gameId)
+        {
+            var match = await _context.TournamentMatches
+                .AsNoTracking()
+                .FirstOrDefaultAsync(m => m.GameId == gameId);
+
+            Tournament? tournament = null;
+            if (match != null)
+            {
+                tournament = await _context.Tournaments
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(t => t.Id == match.TournamentId);
+            }
+
+            var liveState = Hubs.MessagingHub.GetLiveTournamentMatchSnapshot(gameId);
+            return Ok(new
+            {
+                found = liveState != null || match != null,
+                gameId = gameId,
+                tournamentName = tournament?.Name ?? "Torneo El Pericón",
+                round = match?.Round ?? "Final",
+                status = match?.Status ?? "Desconocido",
+                totalPot = tournament?.TotalPot ?? 0,
+                netPrize = tournament != null ? Math.Max(0, tournament.TotalPot - tournament.HouseCommission) : 0,
+                playerOneUsername = match?.PlayerOneUsername ?? "",
+                playerTwoUsername = match?.PlayerTwoUsername ?? "",
+                playerOneScore = match?.PlayerOneScore ?? 0,
+                playerTwoScore = match?.PlayerTwoScore ?? 0,
+                winnerUsername = match?.WinnerUsername,
+                liveState = liveState
+            });
+        }
+
         [HttpGet("promos")]
         public async Task<IActionResult> GetPromoCodes()
         {

@@ -3858,23 +3858,23 @@ namespace PericonAPI.Models
 
             {
 
-                case 4:  // 5 de Oros (Perico)
+                case 4:  // 5 de Oros (El Cinco)
 
                     return 30;
 
-                case 33: // 4 de Bastos (Perica)
+                case 33: // 4 de Bastos (El Cuatro)
 
                     return 29;
 
-                case 38: // 11 de Bastos
+                case 38: // 11 de Bastos (El Perico)
 
                     return 27;
 
-                case 0:  // 1 de Oro
+                case 0:  // 1 de Oros (La Hueva)
 
                     return 26;
 
-                case 7:  // 10 de Oro
+                case 7:  // 10 de Oros (La Cagalera)
 
                     return 25;
 
@@ -3882,13 +3882,13 @@ namespace PericonAPI.Models
 
 
 
-            // 3 del palo de la vida (El Gollero)
+            // 3 del palo de la vida (El Goyero)
 
             if (suitCard == cardLife && faceValue == 3) return 28;
 
 
 
-            // 2 del palo de la vida
+            // 2 del palo de la vida (La Malilla)
 
             if (suitCard == cardLife && faceValue == 2) return 24;
 
