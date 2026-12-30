@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using PericonAPI.Classes;
 using PericonAPI.Data;
 using PericonAPI.Models;
 
@@ -180,8 +181,8 @@ namespace PericonAPI.Controllers
                 user.Wins += 1;
                 if (!user.IsVirtualBot)
                 {
-                    var todayUtc = DateTime.UtcNow.Date;
-                    if (user.LastDailyWinDate == null || user.LastDailyWinDate.Value.Date != todayUtc)
+                    var (vetStartUtc, vetEndUtc) = VenezuelaTime.GetTodayRangeUtc();
+                    if (user.LastDailyWinDate == null || user.LastDailyWinDate.Value < vetStartUtc || user.LastDailyWinDate.Value >= vetEndUtc)
                     {
                         user.DailyWins = 1;
                         user.LastDailyWinDate = DateTime.UtcNow;
@@ -581,14 +582,14 @@ namespace PericonAPI.Controllers
         {
             var nowUtc = DateTime.UtcNow;
             var vetNow = nowUtc.AddHours(-4); // Hora de Venezuela (UTC-4)
-            var todayUtcDate = nowUtc.Date;
+            var (vetTodayStartUtc, vetTomorrowStartUtc) = VenezuelaTime.GetTodayRangeUtc();
 
             // Liquidación automática si el día de ayer no se liquidó
             await CheckAndSettleYesterdayLeaderboard(vetNow);
 
-            // Consultar jugadores humanos activos con victorias hoy (Exclusión total de bots)
+            // Consultar jugadores humanos activos con victorias hoy en horario de Venezuela (00:00-23:59 VET)
             var dailyPlayers = await _context.Users
-                .Where(u => u.IsActive && !u.IsVirtualBot && u.Username != "Guardian" && u.DailyWins > 0 && u.LastDailyWinDate != null && u.LastDailyWinDate.Value.Date == todayUtcDate)
+                .Where(u => u.IsActive && !u.IsVirtualBot && u.Username != "Guardian" && u.DailyWins > 0 && u.LastDailyWinDate != null && u.LastDailyWinDate.Value >= vetTodayStartUtc && u.LastDailyWinDate.Value < vetTomorrowStartUtc)
                 .OrderByDescending(u => u.DailyWins)
                 .ThenByDescending(u => u.Coins)
                 .Take(10)
@@ -651,9 +652,10 @@ namespace PericonAPI.Controllers
                 bool alreadySettled = await _context.DailyLeaderboardRewards.AnyAsync(r => r.RewardDate == yesterdayStr);
                 if (alreadySettled) return;
 
-                // Buscar el Top 3 de ayer con mínimo 2 victorias
+                // Buscar el Top 3 de ayer (horario Venezuela) con mínimo 2 victorias
+                var (vetYesterdayStartUtc, vetTodayStartUtc) = VenezuelaTime.GetYesterdayRangeUtc();
                 var yesterdayWinners = await _context.Users
-                    .Where(u => u.IsActive && !u.IsVirtualBot && u.Username != "Guardian" && u.DailyWins >= 2 && u.LastDailyWinDate != null && u.LastDailyWinDate.Value.Date == yesterdayDate)
+                    .Where(u => u.IsActive && !u.IsVirtualBot && u.Username != "Guardian" && u.DailyWins >= 2 && u.LastDailyWinDate != null && u.LastDailyWinDate.Value >= vetYesterdayStartUtc && u.LastDailyWinDate.Value < vetTodayStartUtc)
                     .OrderByDescending(u => u.DailyWins)
                     .ThenByDescending(u => u.Coins)
                     .Take(3)

@@ -6178,9 +6178,9 @@ namespace PericonAPI.Hubs
 
                                 {
 
-                                    var todayUtc = DateTime.UtcNow.Date;
+                                    var (vetStartUtc, vetEndUtc) = VenezuelaTime.GetTodayRangeUtc();
 
-                                    if (dbWinner.LastDailyWinDate == null || dbWinner.LastDailyWinDate.Value.Date != todayUtc)
+                                    if (dbWinner.LastDailyWinDate == null || dbWinner.LastDailyWinDate.Value < vetStartUtc || dbWinner.LastDailyWinDate.Value >= vetEndUtc)
 
                                     {
 
@@ -6349,9 +6349,9 @@ namespace PericonAPI.Hubs
 
                                 {
 
-                                    var todayUtc = DateTime.UtcNow.Date;
+                                    var (vetStartUtc, vetEndUtc) = VenezuelaTime.GetTodayRangeUtc();
 
-                                    if (dbWinner.LastDailyWinDate == null || dbWinner.LastDailyWinDate.Value.Date != todayUtc)
+                                    if (dbWinner.LastDailyWinDate == null || dbWinner.LastDailyWinDate.Value < vetStartUtc || dbWinner.LastDailyWinDate.Value >= vetEndUtc)
 
                                     {
 
@@ -10096,9 +10096,9 @@ namespace PericonAPI.Hubs
 
                                 {
 
-                                    var todayUtc = DateTime.UtcNow.Date;
+                                    var (vetStartUtc, vetEndUtc) = VenezuelaTime.GetTodayRangeUtc();
 
-                                    if (dbUser.LastDailyWinDate == null || dbUser.LastDailyWinDate.Value.Date != todayUtc)
+                                    if (dbUser.LastDailyWinDate == null || dbUser.LastDailyWinDate.Value < vetStartUtc || dbUser.LastDailyWinDate.Value >= vetEndUtc)
 
                                     {
 
