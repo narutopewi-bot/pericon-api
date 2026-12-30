@@ -7179,49 +7179,102 @@ namespace PericonAPI.Hubs
 
                 if (diff is "favor_40_60" or "favorecido") diff = "favor_jugador";
 
-                for (int i = 0; i < games.Count; i++)
+                lock (games)
                 {
-                    var g = games[i];
-                    if (g == null || (!g.IsBotMatch && !g.IsSolitaire)) continue;
-
-                    bool matchUser = (userId > 0 && g.PlayerOne == userId)
-                                  || (!string.IsNullOrEmpty(cleanName) && (g.NamePOne ?? "").Trim().ToLowerInvariant() == cleanName);
-
-                    if (matchUser)
+                    for (int i = 0; i < games.Count; i++)
                     {
-                        g.BotDifficulty = diff;
-                        if (diff == "favor_jugador")
+                        var g = games[i];
+                        if (g == null || (!g.IsBotMatch && !g.IsSolitaire)) continue;
+                        if (!string.IsNullOrEmpty(g.RoomName) && g.RoomName.StartsWith("sala-torneo-", StringComparison.OrdinalIgnoreCase)) continue;
+
+                        bool matchUser = (userId > 0 && g.PlayerOne == userId)
+                                      || (!string.IsNullOrEmpty(cleanName) && (g.NamePOne ?? "").Trim().ToLowerInvariant() == cleanName);
+
+                        if (matchUser)
                         {
-                            g.MustFavorBotToBreakStreak = false;
-                            g.UserBalanceMode = UserBotBalanceMode.Normal;
-                            g.IsTargetedForStabilization = false;
+                            g.BotDifficulty = diff;
+                            if (diff == "favor_jugador")
+                            {
+                                g.MustFavorBotToBreakStreak = false;
+                                g.UserBalanceMode = UserBotBalanceMode.Normal;
+                                g.IsTargetedForStabilization = false;
+                            }
+                            else if (diff == "medio")
+                            {
+                                g.MustFavorUserToBreakStreak = false;
+                                g.MustFavorBotToBreakStreak = false;
+                                g.UserBalanceMode = UserBotBalanceMode.BalancedGradualEdge;
+                                g.IsTargetedForStabilization = false;
+                            }
+                            else if (diff == "dificil")
+                            {
+                                g.MustFavorUserToBreakStreak = false;
+                                g.MustFavorBotToBreakStreak = true;
+                                g.UserBalanceMode = UserBotBalanceMode.DefendHouse;
+                                g.IsTargetedForStabilization = true;
+                            }
+                            else // facil
+                            {
+                                g.MustFavorBotToBreakStreak = false;
+                                g.UserBalanceMode = UserBotBalanceMode.Normal;
+                                g.IsTargetedForStabilization = false;
+                            }
+                            Console.WriteLine($"[LiveBotCalibration] Partida activa #{g.Id} de {g.NamePOne} actualizada en caliente a modo '{diff}'.");
                         }
-                        else if (diff == "medio")
-                        {
-                            g.MustFavorUserToBreakStreak = false;
-                            g.UserBalanceMode = UserBotBalanceMode.BalancedGradualEdge;
-                            g.IsTargetedForStabilization = false;
-                        }
-                        else if (diff == "dificil")
-                        {
-                            g.MustFavorUserToBreakStreak = false;
-                            g.MustFavorBotToBreakStreak = true;
-                            g.UserBalanceMode = UserBotBalanceMode.DefendHouse;
-                            g.IsTargetedForStabilization = true;
-                        }
-                        else // facil
-                        {
-                            g.MustFavorBotToBreakStreak = false;
-                            g.UserBalanceMode = UserBotBalanceMode.Normal;
-                            g.IsTargetedForStabilization = false;
-                        }
-                        Console.WriteLine($"[LiveBotCalibration] Partida activa #{g.Id} de {g.NamePOne} actualizada en caliente a modo '{diff}'.");
                     }
                 }
             }
             catch (Exception ex)
             {
                 Console.WriteLine($"[LiveBotCalibration] Error al actualizar partida en vivo: {ex.Message}");
+            }
+        }
+
+        public static void ApplyGlobalBotDifficultyLive(string rawMode, HashSet<int>? skipUserIds = null)
+        {
+            try
+            {
+                string diff = (rawMode ?? "medio").Trim().ToLowerInvariant();
+                if (diff != "facil" && diff != "medio" && diff != "dificil") diff = "medio";
+
+                int updated = 0;
+                lock (games)
+                {
+                    foreach (var g in games)
+                    {
+                        if (g == null || (!g.IsBotMatch && !g.IsSolitaire)) continue;
+                        if (!string.IsNullOrEmpty(g.RoomName) && g.RoomName.StartsWith("sala-torneo-", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (skipUserIds != null && g.PlayerOne > 0 && skipUserIds.Contains(g.PlayerOne)) continue;
+
+                        g.BotDifficulty = diff;
+                        if (diff == "dificil")
+                        {
+                            g.MustFavorUserToBreakStreak = false;
+                            g.MustFavorBotToBreakStreak = true;
+                            g.UserBalanceMode = UserBotBalanceMode.DefendHouse;
+                            g.IsTargetedForStabilization = true;
+                        }
+                        else if (diff == "medio")
+                        {
+                            g.MustFavorUserToBreakStreak = false;
+                            g.MustFavorBotToBreakStreak = false;
+                            g.UserBalanceMode = UserBotBalanceMode.BalancedGradualEdge;
+                            g.IsTargetedForStabilization = false;
+                        }
+                        else
+                        {
+                            g.MustFavorBotToBreakStreak = false;
+                            g.UserBalanceMode = UserBotBalanceMode.Normal;
+                            g.IsTargetedForStabilization = false;
+                        }
+                        updated++;
+                    }
+                }
+                Console.WriteLine($"[LiveBotCalibration] Modo global '{diff}' aplicado en caliente a {updated} partida(s) activa(s).");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[LiveBotCalibration] Error aplicando modo global en vivo: {ex.Message}");
             }
         }
 

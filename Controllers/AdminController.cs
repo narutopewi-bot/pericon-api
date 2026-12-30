@@ -149,10 +149,20 @@ namespace PericonAPI.Controllers
 
             string description = mode switch
             {
-                "facil" => "Modo Fácil (40% Casa / 60% Jugador - 6 de cada 10 a favor de los jugadores)",
-                "dificil" => "Modo Difícil (65% Casa / 35% Jugador - Mayor dificultad)",
+                "facil" => "Modo Fácil (50% Casa / 50% Jugador - Modo Recreativo)",
+                "dificil" => "Modo Difícil / Muro (85% Casa / 15% Jugador - Contención Total)",
                 _ => "Modo Medio (60% Casa / 40% Jugador - Retención Progresiva)"
             };
+
+            var humanOverrides = await _context.Users
+                .AsNoTracking()
+                .Where(u => !u.IsVirtualBot && u.BotDifficulty != null && u.BotDifficulty != "" && u.BotDifficulty != "general" && u.BotDifficulty != "global")
+                .Select(u => new { id = u.Id, username = u.Username, difficulty = u.BotDifficulty })
+                .ToListAsync();
+
+            var nonCheOverrides = humanOverrides
+                .Where(u => u.id != 202 && !string.Equals(u.username, "Che", StringComparison.OrdinalIgnoreCase))
+                .ToList();
 
             return Ok(new
             {
@@ -161,7 +171,10 @@ namespace PericonAPI.Controllers
                 userAdvantage,
                 housePercent = Math.Round(houseAdvantage * 100),
                 userPercent = Math.Round(userAdvantage * 100),
-                description
+                description,
+                humanOverridesCount = nonCheOverrides.Count,
+                humanOverrides = nonCheOverrides,
+                cheOverride = humanOverrides.FirstOrDefault(u => u.id == 202 || string.Equals(u.username, "Che", StringComparison.OrdinalIgnoreCase))
             });
         }
 
@@ -186,6 +199,28 @@ namespace PericonAPI.Controllers
 
             GamePlayOneVsOne.SetBotDifficulty(cleanMode);
 
+            var customUserIds = new HashSet<int> { 202 };
+            bool overridesLoaded = false;
+            try
+            {
+                var ids = await _context.Users
+                    .AsNoTracking()
+                    .Where(u => !u.IsVirtualBot && u.BotDifficulty != null && u.BotDifficulty != "" && u.BotDifficulty != "general" && u.BotDifficulty != "global")
+                    .Select(u => u.Id)
+                    .ToListAsync();
+                customUserIds = ids.ToHashSet();
+                overridesLoaded = true;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[LiveBotCalibration] No se pudieron leer overrides individuales desde BD; se omite actualización en caliente para no pisar cuentas especiales: {ex.Message}");
+            }
+
+            if (overridesLoaded)
+            {
+                PericonAPI.Hubs.MessagingHub.ApplyGlobalBotDifficultyLive(cleanMode, customUserIds);
+            }
+
             try
             {
                 var setting = await _context.SystemSettings.FirstOrDefaultAsync(s => s.Key == "BotDifficultyMode");
@@ -204,10 +239,7 @@ namespace PericonAPI.Controllers
                     setting.UpdatedAt = DateTime.UtcNow;
                 }
 
-                // Sincronizar también la columna BotDifficulty de todos los bots virtuales en la tabla Users
-                await _context.Users
-                    .Where(u => u.IsVirtualBot)
-                    .ExecuteUpdateAsync(s => s.SetProperty(u => u.BotDifficulty, cleanMode));
+                // No tocar Users.BotDifficulty de jugadores humanos con control individual (ej: Che).
 
                 await _context.SaveChangesAsync();
             }
@@ -230,6 +262,45 @@ namespace PericonAPI.Controllers
                 houseAdvantage = GamePlayOneVsOne.BotAdvantageProbability,
                 description,
                 message = $"Dificultad del Bot actualizada a {description}."
+            });
+        }
+
+        [HttpPost("bot-difficulty/reset-overrides")]
+        public async Task<IActionResult> ResetHumanBotOverrides([FromQuery] bool preserveChe = true)
+        {
+            var usersToReset = await _context.Users
+                .Where(u => !u.IsVirtualBot && u.BotDifficulty != null && u.BotDifficulty != "" && u.BotDifficulty != "general" && u.BotDifficulty != "global")
+                .ToListAsync();
+
+            int cleared = 0;
+            foreach (var u in usersToReset)
+            {
+                bool isChe = u.Id == 202 || string.Equals(u.Username, "Che", StringComparison.OrdinalIgnoreCase);
+                if (preserveChe && isChe) continue;
+
+                u.BotDifficulty = null;
+                GamePlayOneVsOne.StabilizedUserIds.Remove(u.Id);
+                GamePlayOneVsOne.StabilizedUsers.Remove(u.Username);
+                GamePlayOneVsOne.FavoredVipUserIds.Remove(u.Id);
+                GamePlayOneVsOne.FavoredVipUsers.Remove(u.Username);
+                PericonAPI.Hubs.MessagingHub.ApplyUserBotDifficultyLive(u.Id, u.Username, "general");
+                cleared++;
+            }
+
+            if (cleared > 0)
+            {
+                await _context.SaveChangesAsync();
+                GamePlayOneVsOne.SaveBotSettingsToFile();
+            }
+
+            return Ok(new
+            {
+                clearedCount = cleared,
+                preservedChe = preserveChe,
+                globalMode = GamePlayOneVsOne.BotDifficultyMode,
+                message = cleared > 0
+                    ? $"Se limpiaron {cleared} configuración(es) individual(es). Ahora heredan el modo global {GamePlayOneVsOne.BotDifficultyMode.ToUpperInvariant()}{(preserveChe ? " (Che quedó intacto)." : ".")}"
+                    : "No había jugadores con configuración individual distinta al modo global."
             });
         }
 
@@ -1799,23 +1870,18 @@ namespace PericonAPI.Controllers
                 }
 
                 else if (clean == "facil")
-
                 {
-
-                    GamePlayOneVsOne.FavoredVipUserIds.Add(user.Id);
-
-                    GamePlayOneVsOne.FavoredVipUsers.Add(user.Username);
-
+                    // Fácil es 50/50 limpio: NO agregar al usuario a FavoredVipUsers (que da 60% a favor)
+                    GamePlayOneVsOne.FavoredVipUserIds.Remove(user.Id);
+                    GamePlayOneVsOne.FavoredVipUsers.Remove(user.Username);
                     GamePlayOneVsOne.StabilizedUserIds.Remove(user.Id);
-
                     GamePlayOneVsOne.StabilizedUsers.Remove(user.Username);
-
                 }
 
-                else // medio (60% Casa / 40% Che - Retencion Progresiva)
+                else // medio (60% Casa / 40% Jugador - Retencion Progresiva)
                 {
-                    GamePlayOneVsOne.StabilizedUserIds.Add(user.Id);
-                    GamePlayOneVsOne.StabilizedUsers.Add(user.Username);
+                    GamePlayOneVsOne.StabilizedUserIds.Remove(user.Id);
+                    GamePlayOneVsOne.StabilizedUsers.Remove(user.Username);
                     GamePlayOneVsOne.FavoredVipUserIds.Remove(user.Id);
                     GamePlayOneVsOne.FavoredVipUsers.Remove(user.Username);
                 }
